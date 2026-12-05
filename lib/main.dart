@@ -1,0 +1,3563 @@
+// Copyright (c) 2026 Santiago Garialdi. All Rights Reserved. DNDA Argentina Registered.
+// Community & non-profit use licensed under GNU AGPLv3 (see LICENSE file).
+// Commercial, cloud & ESG/RSE data services require separate Commercial License (see NOTICE file).
+// Unauthorized commercial exploitation or network deployment without full source disclosure is prohibited.
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+import 'package:otp/otp.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:encrypt/encrypt.dart' as enc;
+// ignore: depend_on_referenced_packages
+import 'package:flutter_web_plugins/url_strategy.dart';
+import 'services/storage_service.dart';
+import 'screens/formulario_screen.dart';
+
+final enc.Key _masterSecretKey = enc.Key.fromUtf8('AbastoSecureKey1234567890Project');
+
+String getBaseOrigin() {
+  final base = Uri.base;
+  final host = base.host;
+  if (host == 'localhost' || host == '127.0.0.1' || host == '192.168.1.194') {
+    return 'http://192-168-1-194.sslip.io:${base.port}';
+  }
+  return base.origin;
+}
+
+String encryptPayload(String username, String seed) {
+  final cleanSeed = seed.replaceAll('=', '');
+  final rawPayload = '$username|$cleanSeed';
+  final iv = enc.IV.fromSecureRandom(16);
+  final encrypted = enc.Encrypter(enc.AES(_masterSecretKey)).encrypt(rawPayload, iv: iv);
+
+  final combined = Uint8List.fromList([...iv.bytes, ...encrypted.bytes]);
+  var b64Url = base64UrlEncode(combined);
+  while (b64Url.endsWith('=')) {
+    b64Url = b64Url.substring(0, b64Url.length - 1);
+  }
+  return b64Url;
+}
+
+String? getTokenParam() {
+  final uri = Uri.base;
+  var token = uri.queryParameters['t'] ?? uri.queryParameters['token'];
+  if (token == null || token.isEmpty) {
+    try {
+      final fragment = uri.fragment;
+      if (fragment.isNotEmpty) {
+        final fragUri = Uri.parse(fragment.startsWith('/') ? 'http://localhost$fragment' : 'http://localhost/$fragment');
+        token = fragUri.queryParameters['t'] ?? fragUri.queryParameters['token'];
+      }
+    } catch (_) {}
+  }
+  return token;
+}
+
+String decryptPayload(String tokenStr) {
+  final normalized = base64Url.normalize(tokenStr);
+  final combined = base64Url.decode(normalized);
+  if (combined.length <= 16) throw Exception('Invalid token length');
+
+  final ivBytes = combined.sublist(0, 16);
+  final cipherBytes = combined.sublist(16);
+
+  final iv = enc.IV(ivBytes);
+  final encrypted = enc.Encrypted(cipherBytes);
+
+  return enc.Encrypter(enc.AES(_masterSecretKey)).decrypt(encrypted, iv: iv);
+}
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  usePathUrlStrategy();
+  await StorageService.init();
+
+  try {
+    final tokenParam = getTokenParam();
+    if (tokenParam != null && tokenParam.isNotEmpty) {
+      try {
+        final plaintext = decryptPayload(tokenParam);
+        final parts = plaintext.split('|');
+        if (parts.length == 2) {
+          final user = parts[0];
+          final seed = parts[1];
+          final configBox = Hive.box('abasto_config_storage');
+          configBox.put('seed_$user', seed);
+          configBox.put('totp_secret_seed', seed);
+          configBox.put('active_operator_name', user);
+          configBox.put('current_logged_operator', user);
+          configBox.put('is_linked', false);
+          configBox.flush();
+
+          final usuariosBox = Hive.box('abasto_usuarios_storage');
+          usuariosBox.put(user, {
+            'username': user,
+            'password': '',
+            'secret2FA': seed,
+            'estadoActivo': true,
+            'fechaAlta': DateTime.now().toIso8601String(),
+          });
+          usuariosBox.flush();
+        }
+      } catch (decryptionError) {
+        StorageService.registrarAuditoriaGlobal(
+          'ERROR_CIFRADO_TOKEN_GLOBAL',
+          'Decryption or payload corruption failed for token: $tokenParam',
+          'global',
+          'TokenError',
+          0.0,
+        );
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  runApp(const AbastoApp());
+}
+
+class AbastoApp extends StatefulWidget {
+  const AbastoApp({super.key});
+
+  @override
+  State<AbastoApp> createState() => _AbastoAppState();
+}
+
+class _AbastoAppState extends State<AbastoApp> {
+  bool _isDarkMode = false;
+  String? _currentUsuarioLogueado;
+  bool get _isAdmin => Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() == 'admin';
+
+  @override
+  void initState() {
+    super.initState();
+    _isDarkMode = StorageService.obtenerTema();
+  }
+
+  Future<void> _toggleTheme() async {
+    setState(() {
+      _isDarkMode = !_isDarkMode;
+    });
+    await StorageService.guardarTema(_isDarkMode);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Abasto',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        brightness: Brightness.light,
+        primarySwatch: Colors.orange,
+        scaffoldBackgroundColor: Colors.white,
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Colors.orange,
+          foregroundColor: Colors.white,
+        ),
+      ),
+      darkTheme: ThemeData(
+        brightness: Brightness.dark,
+        primarySwatch: Colors.orange,
+        scaffoldBackgroundColor: const Color(0xFF121212),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF1F1F1F),
+          foregroundColor: Colors.orange,
+        ),
+      ),
+      themeMode: _isDarkMode ? ThemeMode.dark : ThemeMode.light,
+      home: Builder(builder: (context) => Scaffold(
+        appBar: AppBar(
+          title: ValueListenableBuilder<Box>(
+            valueListenable: Hive.box('abasto_config_storage').listenable(),
+            builder: (context, configBox, _) {
+              final activeOp = configBox.get('current_logged_operator')?.toString() ?? _currentUsuarioLogueado ?? 'Invitado';
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Gestión Social Libre',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 18,
+                      color: _isDarkMode ? Colors.orange : Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Operador: $activeOp',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: _isDarkMode ? Colors.orangeAccent : Colors.orange.shade100,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+          elevation: 2,
+          actions: [
+            if (_currentUsuarioLogueado != null) ...[
+              ValueListenableBuilder<Box>(
+                valueListenable: Hive.box('abasto_config_storage').listenable(),
+                builder: (context, configBox, _) {
+                  final currentOp = configBox.get('current_logged_operator')?.toString() ?? _currentUsuarioLogueado ?? '';
+                  if (currentOp == 'admin') {
+                    return IconButton(
+                      icon: const Icon(Icons.admin_panel_settings_rounded),
+                      tooltip: 'Gestión de Usuarios (2FA)',
+                      onPressed: () => _mostrarDialogoGestionUsuarios(context),
+                    );
+                  }
+                  return const SizedBox.shrink();
+                },
+              ),
+              IconButton(
+                icon: const Icon(Icons.map_rounded),
+                tooltip: 'Regiones y Zonas',
+                onPressed: () => _mostrarDialogoGestionRegionesYZonas(context),
+              ),
+              IconButton(
+                icon: const Icon(Icons.people_rounded),
+                tooltip: 'Gestionar Donantes',
+                onPressed: () => _mostrarDialogoGestionDonantes(context),
+              ),
+            ],
+            IconButton(
+              icon: Icon(_isDarkMode ? Icons.light_mode : Icons.dark_mode),
+              tooltip: 'Cambiar modo de color',
+              onPressed: _toggleTheme,
+            ),
+            if (_currentUsuarioLogueado != null)
+              IconButton(
+                icon: const Icon(Icons.logout),
+                tooltip: 'Cerrar sesión',
+                onPressed: () {
+                  final configBox = Hive.box('abasto_config_storage');
+                  configBox.delete('active_operator_name');
+                  configBox.delete('current_logged_operator');
+                  configBox.flush();
+                  setState(() {
+                    _currentUsuarioLogueado = null;
+                  });
+                },
+              ),
+          ],
+        ),
+        body: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 600),
+          transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: child),
+          child: _currentUsuarioLogueado == null
+              ? LoginScreen(
+                  onLoginSuccess: (username) {
+                    SystemSound.play(SystemSoundType.alert);
+                    HapticFeedback.heavyImpact();
+                    final configBox = Hive.box('abasto_config_storage');
+                    configBox.put('active_operator_name', username);
+                    configBox.put('current_logged_operator', username);
+                    configBox.flush();
+                    setState(() {
+                      _currentUsuarioLogueado = username;
+                    });
+                  },
+                )
+              : HomeScreen(
+                  key: ValueKey(_currentUsuarioLogueado),
+                  currentUsuarioLogueado: _currentUsuarioLogueado!,
+                  isDarkMode: _isDarkMode,
+                  onThemeChanged: _toggleTheme,
+                ),
+        ),
+      ),
+      ),
+    );
+  }
+
+  String _generateRandomBase32Seed() {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    final random = DateTime.now().microsecondsSinceEpoch;
+    String seed = '';
+    for (int i = 0; i < 16; i++) {
+      seed += chars[(random + i * 7) % chars.length];
+    }
+    return seed;
+  }
+
+  void _mostrarDialogoGestionUsuarios(BuildContext context) {
+    if (Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() != 'admin') return;
+    final userController = TextEditingController();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setDialogState) {
+            return AlertDialog(
+              backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              title: Row(
+                children: [
+                  const Icon(Icons.admin_panel_settings, color: Colors.orange),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Control Central de Gestores',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 420,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Dar de Alta Nuevo Dispositivo/Gestor',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                          color: isDark ? Colors.orangeAccent : Colors.orange,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: userController,
+                        style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                        decoration: InputDecoration(
+                          labelText: 'Identificador',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.orange,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        icon: const Icon(Icons.person_add, size: 18),
+                        label: const Text('+ Registrar'),
+                        onPressed: () async {
+                          final u = userController.text.trim();
+                          if (u.isNotEmpty) {
+                            final autoSeed = _generateRandomBase32Seed();
+                            await StorageService.guardarUsuario(u, '', autoSeed);
+                            userController.clear();
+                            setDialogState(() {});
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('Gestor "$u" registrado con éxito.'),
+                                  backgroundColor: Colors.green,
+                                ),
+                              );
+                            }
+                          }
+                        },
+                      ),
+                      const Divider(height: 32),
+                      Text(
+                        'Gestores y Dispositivos Autorizados',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                          color: isDark ? Colors.white70 : Colors.black87,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      ValueListenableBuilder<Box>(
+                        valueListenable: Hive.box('abasto_usuarios_storage').listenable(),
+                        builder: (BuildContext context, Box usuariosBox, Widget? child) {
+                          final keys = usuariosBox.keys.toList();
+                          if (keys.isEmpty) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12.0),
+                              child: Text(
+                                'No hay gestores dados de alta.',
+                                style: TextStyle(color: isDark ? Colors.white60 : Colors.black54),
+                              ),
+                            );
+                          }
+
+                          return ListView.builder(
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            itemCount: keys.length,
+                            itemBuilder: (BuildContext context, int index) {
+                              final key = keys[index];
+                              final u = usuariosBox.get(key);
+                              if (u == null || u is! Map) return const SizedBox.shrink();
+
+                              final bool activo = u['estadoActivo'] ?? true;
+                              final username = u['username']?.toString() ?? key.toString();
+
+                              return Container(
+                                margin: const EdgeInsets.symmetric(vertical: 4),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade50,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: isDark ? Colors.white10 : Colors.grey.shade200,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        CircleAvatar(
+                                          radius: 14,
+                                          backgroundColor: activo ? Colors.teal.shade100 : Colors.red.shade100,
+                                          child: Icon(
+                                            activo ? Icons.person : Icons.block,
+                                            color: activo ? Colors.teal : Colors.red,
+                                            size: 16,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                username,
+                                                style: TextStyle(
+                                                  fontWeight: FontWeight.bold,
+                                                  color: isDark ? Colors.white : Colors.black87,
+                                                  decoration: activo ? TextDecoration.none : TextDecoration.lineThrough,
+                                                ),
+                                              ),
+                                              Text(
+                                                activo ? 'Activo' : 'Revocado',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: activo ? Colors.green : Colors.redAccent,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                                      children: [
+                                        IconButton(
+                                          icon: const Icon(Icons.link, color: Colors.blueAccent, size: 20),
+                                          tooltip: 'Generar Enlace de Activación Cifrado',
+                                          onPressed: () {
+                                            final secret = u['secret2FA']?.toString() ?? _generateRandomBase32Seed();
+                                            final compactToken = encryptPayload(username, secret);
+                                            final origin = getBaseOrigin();
+                                            final magicLink = '$origin/?t=$compactToken';
+                                            Clipboard.setData(ClipboardData(text: magicLink));
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('Enlace mágico cifrado copiado al portapapeles.'),
+                                                backgroundColor: Colors.blue,
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                        IconButton(
+                                          icon: const Icon(Icons.send, color: Colors.green, size: 20),
+                                          tooltip: 'Enviar por WhatsApp',
+                                          onPressed: () async {
+                                            final secret = u['secret2FA']?.toString() ?? _generateRandomBase32Seed();
+                                            final compactToken = encryptPayload(username, secret);
+                                            final origin = getBaseOrigin();
+                                            final magicLink = '$origin/?t=$compactToken';
+                                            final message = 'Hola $username, este es tu enlace de acceso único a Proyecto Abasto \n(abrilo una vez para activar tu cuenta): \n\n$magicLink';
+                                            final waUrl = Uri.parse('https://wa.me/?text=${Uri.encodeComponent(message)}');
+
+                                            await StorageService.registrarAuditoriaGlobal(
+                                              'ENVIAR_WHATSAPP_GESTOR',
+                                              'Admin generated WhatsApp share link for: $username',
+                                              'global',
+                                              username,
+                                              0.0,
+                                            );
+
+                                            try {
+                                              if (await canLaunchUrl(waUrl)) {
+                                                await launchUrl(waUrl, mode: LaunchMode.externalApplication);
+                                              } else {
+                                                await launchUrl(waUrl, mode: LaunchMode.externalApplication);
+                                              }
+                                            } catch (_) {
+                                              Clipboard.setData(ClipboardData(text: magicLink));
+                                            }
+                                          },
+                                        ),
+                                        IconButton(
+                                          icon: const Icon(Icons.qr_code, color: Colors.orange, size: 20),
+                                          tooltip: 'Mostrar Código QR',
+                                          onPressed: () {
+                                            final secret = u['secret2FA']?.toString() ?? _generateRandomBase32Seed();
+                                            final qrUri = 'otpauth://totp/Abasto:${Uri.encodeComponent(username)}?secret=${Uri.encodeComponent(secret)}&issuer=ProyectoAbasto';
+                                            showDialog(
+                                              context: context,
+                                              builder: (qrContext) => AlertDialog(
+                                                backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                                                title: Row(
+                                                  children: [
+                                                    const Icon(Icons.qr_code, color: Colors.orange),
+                                                    const SizedBox(width: 8),
+                                                    Expanded(
+                                                      child: Text(
+                                                        'QR de Provisión: $username',
+                                                        style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                                                        maxLines: 2,
+                                                        overflow: TextOverflow.ellipsis,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                content: SizedBox(
+                                                  width: 280,
+                                                  height: 280,
+                                                  child: Center(
+                                                    child: QrImageView(
+                                                      data: qrUri,
+                                                      version: QrVersions.auto,
+                                                      size: 240.0,
+                                                      backgroundColor: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                                actions: [
+                                                  ElevatedButton(
+                                                    style: ElevatedButton.styleFrom(
+                                                      backgroundColor: Colors.orange,
+                                                      foregroundColor: Colors.white,
+                                                    ),
+                                                    onPressed: () => Navigator.pop(qrContext),
+                                                    child: const Text('Cerrar'),
+                                                  ),
+                                                ],
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                        activo
+                                            ? (_isAdmin
+                                                ? IconButton(
+                                                    icon: const Icon(Icons.block_rounded, color: Colors.redAccent, size: 20),
+                                                    tooltip: 'Desactivar / Revocar Acceso (Kill-Switch)',
+                                                    onPressed: () async {
+                                                      await StorageService.revocarDispositivo(key.toString());
+                                                      setDialogState(() {});
+                                                      if (context.mounted) {
+                                                        ScaffoldMessenger.of(context).showSnackBar(
+                                                          SnackBar(
+                                                            content: Text('Acceso revocado para "$username".'),
+                                                            backgroundColor: Colors.red,
+                                                          ),
+                                                        );
+                                                      }
+                                                    },
+                                                  )
+                                                : const SizedBox.shrink())
+                                            : Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.red.shade50,
+                                                  borderRadius: BorderRadius.circular(4),
+                                                ),
+                                                child: const Text(
+                                                  'Revocado',
+                                                  style: TextStyle(color: Colors.red, fontSize: 11, fontWeight: FontWeight.bold),
+                                                ),
+                                              ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: isDark ? Colors.grey.shade800 : Colors.grey.shade300,
+                    foregroundColor: isDark ? Colors.white : Colors.black87,
+                  ),
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cerrar'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _mostrarDialogoGestionDonantes(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.people_rounded, color: Colors.teal),
+              const SizedBox(width: 8),
+              Text(
+                'Gestión de Donantes',
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.teal,
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(Icons.person_add),
+                  label: const Text('Registrar Nuevo Donante'),
+                  onPressed: () {
+                    Navigator.pop(dialogContext);
+                    _mostrarDialogoCrearDonante(context);
+                  },
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  height: 250,
+                  child: ValueListenableBuilder<Box>(
+                    valueListenable: Hive.box('abasto_donantes_storage').listenable(),
+                    builder: (context, donantesBox, _) {
+                      final keys = donantesBox.keys.toList();
+                      if (keys.isEmpty) {
+                        return Center(
+                          child: Text(
+                            'No hay donantes registrados.',
+                            style: TextStyle(color: isDark ? Colors.white60 : Colors.black54),
+                          ),
+                        );
+                      }
+                      return ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: keys.length,
+                        itemBuilder: (context, index) {
+                          final d = donantesBox.get(keys[index]);
+                          if (d == null || d is! Map) return const SizedBox.shrink();
+                          return Container(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade50,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: isDark ? Colors.white10 : Colors.grey.shade200),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    const CircleAvatar(
+                                      radius: 16,
+                                      backgroundColor: Colors.teal,
+                                      child: Icon(Icons.favorite, color: Colors.white, size: 18),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(d['nombre'] ?? '', style: TextStyle(fontWeight: FontWeight.bold, color: isDark ? Colors.white : Colors.black87)),
+                                          Text('Tipo: ${d['tipo'] ?? 'Particular'}', style: TextStyle(color: isDark ? Colors.white60 : Colors.black54, fontSize: 12)),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.blueAccent),
+                                      icon: const Icon(Icons.edit, size: 18),
+                                      label: const Text('Editar'),
+                                      onPressed: () {
+                                        Navigator.pop(dialogContext);
+                                        _mostrarDialogoEditarDonante(context, keys[index], d);
+                                      },
+                                    ),
+                                    if (_isAdmin) ...[
+                                      const SizedBox(width: 8),
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+                                        icon: const Icon(Icons.delete, size: 18),
+                                        label: const Text('Eliminar'),
+                                        onPressed: () async {
+                                          final donorName = d['nombre']?.toString() ?? 'Desconocido';
+                                          await donantesBox.delete(keys[index]);
+                                          await donantesBox.flush();
+                                          await StorageService.registrarAuditoriaGlobal(
+                                            'ELIMINAR_DONANTE',
+                                            'Donor $donorName was removed',
+                                            'GLOBAL',
+                                            donorName,
+                                            0.0,
+                                          );
+                                          setDialogState(() {});
+                                        },
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: isDark ? Colors.grey.shade800 : Colors.grey.shade300,
+                foregroundColor: isDark ? Colors.white : Colors.black87,
+              ),
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cerrar'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoEditarDonante(BuildContext context, dynamic key, Map donorData) {
+    final nombreController = TextEditingController(text: donorData['nombre']?.toString() ?? '');
+    String tipoSeleccionado = donorData['tipo']?.toString() ?? 'Particular';
+    final oldName = donorData['nombre']?.toString() ?? 'Desconocido';
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.edit, color: Colors.teal),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Editar Donante',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nombreController,
+                textCapitalization: TextCapitalization.sentences,
+                autofocus: true,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Nombre del Donante / Empresa',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: tipoSeleccionado,
+                dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                decoration: InputDecoration(
+                  labelText: 'Tipo de Donante',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                items: ['Particular', 'Empresa'].map((tipo) {
+                  return DropdownMenuItem(
+                    value: tipo,
+                    child: Text(tipo, style: TextStyle(color: isDark ? Colors.white : Colors.black87)),
+                  );
+                }).toList(),
+                onChanged: (val) {
+                  if (val != null) {
+                    setDialogState(() {
+                      tipoSeleccionado = val;
+                    });
+                  }
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.teal,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final newName = nombreController.text.trim();
+                if (newName.isNotEmpty) {
+                  final donantesBox = Hive.box('abasto_donantes_storage');
+                  final updated = Map<String, dynamic>.from(donorData);
+                  updated['nombre'] = newName;
+                  updated['tipo'] = tipoSeleccionado;
+                  await donantesBox.put(key, updated);
+                  await donantesBox.flush();
+
+                  await StorageService.registrarAuditoriaGlobal(
+                    'EDITAR_DONANTE',
+                    'Donor $oldName updated to $newName',
+                    'GLOBAL',
+                    newName,
+                    0.0,
+                  );
+
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Donante actualizado con éxito.'),
+                        backgroundColor: Colors.green,
+                      ),
+                    );
+                  }
+                }
+              },
+              child: const Text('Guardar Cambios'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoCrearDonante(BuildContext context) {
+    final nombreController = TextEditingController();
+    String tipoSeleccionado = 'Particular';
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.person_add, color: Colors.teal),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Registrar Nuevo Donante',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nombreController,
+                textCapitalization: TextCapitalization.sentences,
+                autofocus: true,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Nombre del Donante / Empresa',
+                  hintText: 'Ej. Juan Pérez o Supermercado Sol',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: tipoSeleccionado,
+                dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                decoration: InputDecoration(
+                  labelText: 'Tipo de Donante',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                items: ['Particular', 'Empresa'].map((tipo) {
+                  return DropdownMenuItem(
+                    value: tipo,
+                    child: Text(
+                      tipo,
+                      style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                    ),
+                  );
+                }).toList(),
+                onChanged: (val) {
+                  if (val != null) {
+                    setDialogState(() {
+                      tipoSeleccionado = val;
+                    });
+                  }
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.teal,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final nombre = nombreController.text.trim();
+                if (nombre.isNotEmpty) {
+                  await StorageService.guardarDonante(nombre, tipoSeleccionado);
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Donante "$nombre" ($tipoSeleccionado) registrado con éxito.'),
+                        backgroundColor: Colors.green,
+                      ),
+                    );
+                  }
+                }
+              },
+              child: const Text('Guardar Donante'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoGestionRegionesYZonas(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.map_rounded, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Gestión de Regiones y Zonas',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    color: isDark ? Colors.white : Colors.black87,
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 450,
+            height: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(backgroundColor: Colors.orange, foregroundColor: Colors.white),
+                          icon: const Icon(Icons.add_location_alt),
+                          label: const Text('Nueva Región'),
+                          onPressed: () {
+                            _mostrarDialogoCrearRegion(context, () => setDialogState(() {}));
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(backgroundColor: Colors.teal, foregroundColor: Colors.white),
+                          icon: const Icon(Icons.add_location),
+                          label: const Text('Nueva Zona'),
+                          onPressed: () {
+                            _mostrarDialogoCrearZona(context, () => setDialogState(() {}));
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+                  Text(
+                    'Regiones Registradas:',
+                    style: TextStyle(fontWeight: FontWeight.bold, color: isDark ? Colors.white70 : Colors.black87),
+                  ),
+                  const SizedBox(height: 8),
+                  ValueListenableBuilder<Box>(
+                    valueListenable: Hive.box('abasto_regiones_storage').listenable(),
+                    builder: (context, regBox, _) {
+                      final keys = regBox.keys.toList();
+                      if (keys.isEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6.0),
+                          child: Text('Sin regiones registradas.', style: TextStyle(fontSize: 12, color: isDark ? Colors.white38 : Colors.grey)),
+                        );
+                      }
+                      return ListView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: keys.length,
+                        itemBuilder: (context, index) {
+                          final r = regBox.get(keys[index]);
+                          if (r == null || r is! Map) return const SizedBox.shrink();
+                          final nombre = r['nombre'] ?? '';
+                          return Container(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: isDark ? Colors.white10 : Colors.grey.shade200),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    const CircleAvatar(radius: 12, backgroundColor: Colors.orange, child: Icon(Icons.public, size: 14, color: Colors.white)),
+                                    const SizedBox(width: 10),
+                                    Expanded(child: Text(nombre, style: TextStyle(fontWeight: FontWeight.bold, color: isDark ? Colors.white : Colors.black87))),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.orange, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.edit, size: 16),
+                                      label: const Text('Editar'),
+                                      onPressed: () {
+                                        _mostrarDialogoEditarRegion(context, keys[index].toString(), nombre, () => setDialogState(() {}));
+                                      },
+                                    ),
+                                    if (_isAdmin) ...[
+                                      const SizedBox(width: 4),
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(foregroundColor: Colors.redAccent, visualDensity: VisualDensity.compact),
+                                        icon: const Icon(Icons.delete, size: 16),
+                                        label: const Text('Eliminar'),
+                                        onPressed: () async {
+                                          await StorageService.borrarRegion(keys[index].toString());
+                                          setDialogState(() {});
+                                        },
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                  const Divider(height: 24),
+                  Text(
+                    'Zonas Registradas:',
+                    style: TextStyle(fontWeight: FontWeight.bold, color: isDark ? Colors.white70 : Colors.black87),
+                  ),
+                  const SizedBox(height: 8),
+                  ValueListenableBuilder<Box>(
+                    valueListenable: Hive.box('abasto_zonas_storage').listenable(),
+                    builder: (context, zonaBox, _) {
+                      final keys = zonaBox.keys.toList();
+                      if (keys.isEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6.0),
+                          child: Text('Sin zonas registradas.', style: TextStyle(fontSize: 12, color: isDark ? Colors.white38 : Colors.grey)),
+                        );
+                      }
+                      return ListView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: keys.length,
+                        itemBuilder: (context, index) {
+                          final z = zonaBox.get(keys[index]);
+                          if (z == null || z is! Map) return const SizedBox.shrink();
+                          final nombre = z['nombre'] ?? '';
+                          final regNombre = z['regionNombre']?.toString() ?? '';
+                          return Container(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: isDark ? Colors.white10 : Colors.grey.shade200),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    const CircleAvatar(radius: 12, backgroundColor: Colors.teal, child: Icon(Icons.place, size: 14, color: Colors.white)),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(nombre, style: TextStyle(fontWeight: FontWeight.bold, color: isDark ? Colors.white : Colors.black87)),
+                                          if (regNombre.isNotEmpty)
+                                            Text('Región: $regNombre', style: TextStyle(fontSize: 11, color: isDark ? Colors.white54 : Colors.black54)),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.teal, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.edit, size: 16),
+                                      label: const Text('Editar'),
+                                      onPressed: () {
+                                        final regId = z['regionId']?.toString();
+                                        _mostrarDialogoEditarZona(context, keys[index].toString(), nombre, regId, regNombre, () => setDialogState(() {}));
+                                      },
+                                    ),
+                                    if (_isAdmin) ...[
+                                      const SizedBox(width: 4),
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(foregroundColor: Colors.redAccent, visualDensity: VisualDensity.compact),
+                                        icon: const Icon(Icons.delete, size: 16),
+                                        label: const Text('Eliminar'),
+                                        onPressed: () async {
+                                          await StorageService.borrarZona(keys[index].toString());
+                                          setDialogState(() {});
+                                        },
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: isDark ? Colors.grey.shade800 : Colors.grey.shade300,
+                foregroundColor: isDark ? Colors.white : Colors.black87,
+              ),
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cerrar'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoCrearRegion(BuildContext context, VoidCallback onSaved) {
+    final controller = TextEditingController();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+        title: Row(
+          children: [
+            const Icon(Icons.add_location_alt, color: Colors.orange),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Registrar Nueva Región',
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: TextField(
+          controller: controller,
+          textCapitalization: TextCapitalization.sentences,
+          autofocus: true,
+          style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+          decoration: InputDecoration(
+            labelText: 'Nombre de la Región',
+            hintText: 'Ej. Región Pampeana, Región NOA...',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.orange, foregroundColor: Colors.white),
+            onPressed: () async {
+              final nombre = controller.text.trim();
+              if (nombre.isNotEmpty) {
+                final id = DateTime.now().millisecondsSinceEpoch.toString();
+                await StorageService.guardarRegion(id, nombre);
+                if (ctx.mounted) Navigator.pop(ctx);
+                onSaved();
+              }
+            },
+            child: const Text('Guardar Región'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _mostrarDialogoCrearZona(BuildContext context, VoidCallback onSaved) {
+    final controller = TextEditingController();
+    String? selectedRegionId;
+    String? selectedRegionNombre;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDlgState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.add_location, color: Colors.teal),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Registrar Nueva Zona',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: controller,
+                textCapitalization: TextCapitalization.sentences,
+                autofocus: true,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Nombre de la Zona',
+                  hintText: 'Ej. Zona Norte, Zona Centro...',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 16),
+              ValueListenableBuilder<Box>(
+                valueListenable: Hive.box('abasto_regiones_storage').listenable(),
+                builder: (context, regBox, _) {
+                  final keys = regBox.keys.toList();
+                  return DropdownButtonFormField<String>(
+                    initialValue: selectedRegionId,
+                    dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                    decoration: InputDecoration(
+                      labelText: 'Región Padre (Opcional)',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    items: [
+                      const DropdownMenuItem<String>(value: null, child: Text('Sin Región Padre')),
+                      ...keys.map((k) {
+                        final r = regBox.get(k);
+                        return DropdownMenuItem<String>(
+                          value: k.toString(),
+                          child: Text(r['nombre'] ?? ''),
+                        );
+                      }),
+                    ],
+                    onChanged: (val) {
+                      setDlgState(() {
+                        selectedRegionId = val;
+                        if (val != null) {
+                          final r = regBox.get(val);
+                          selectedRegionNombre = r?['nombre']?.toString();
+                        } else {
+                          selectedRegionNombre = null;
+                        }
+                      });
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.teal, foregroundColor: Colors.white),
+              onPressed: () async {
+                final nombre = controller.text.trim();
+                if (nombre.isNotEmpty) {
+                  final id = DateTime.now().millisecondsSinceEpoch.toString();
+                  await StorageService.guardarZona(id, nombre, selectedRegionId, selectedRegionNombre);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  onSaved();
+                }
+              },
+              child: const Text('Guardar Zona'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoEditarRegion(BuildContext context, String id, String nombreActual, VoidCallback onSaved) {
+    final controller = TextEditingController(text: nombreActual);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+        title: Row(
+          children: [
+            const Icon(Icons.edit, color: Colors.orange),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Editar Región',
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: TextField(
+          controller: controller,
+          textCapitalization: TextCapitalization.sentences,
+          autofocus: true,
+          style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+          decoration: InputDecoration(
+            labelText: 'Nombre de la Región',
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.orange, foregroundColor: Colors.white),
+            onPressed: () async {
+              final nombre = controller.text.trim();
+              if (nombre.isNotEmpty) {
+                await StorageService.editarRegion(id, nombre);
+                if (ctx.mounted) Navigator.pop(ctx);
+                onSaved();
+              }
+            },
+            child: const Text('Guardar Cambios'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _mostrarDialogoEditarZona(BuildContext context, String id, String nombreActual, String? regionIdActual, String? regionNombreActual, VoidCallback onSaved) {
+    final controller = TextEditingController(text: nombreActual);
+    String? selectedRegionId = regionIdActual;
+    String? selectedRegionNombre = regionNombreActual;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDlgState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.edit, color: Colors.teal),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Editar Zona',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: controller,
+                textCapitalization: TextCapitalization.sentences,
+                autofocus: true,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Nombre de la Zona',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 16),
+              ValueListenableBuilder<Box>(
+                valueListenable: Hive.box('abasto_regiones_storage').listenable(),
+                builder: (context, regBox, _) {
+                  final keys = regBox.keys.toList();
+                  return DropdownButtonFormField<String>(
+                    value: selectedRegionId?.isNotEmpty == true ? selectedRegionId : null,
+                    dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                    decoration: InputDecoration(
+                      labelText: 'Región Padre (Opcional)',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    items: [
+                      const DropdownMenuItem<String>(value: null, child: Text('Sin Región Padre')),
+                      ...keys.map((k) {
+                        final r = regBox.get(k);
+                        return DropdownMenuItem<String>(
+                          value: k.toString(),
+                          child: Text(r['nombre'] ?? ''),
+                        );
+                      }),
+                    ],
+                    onChanged: (val) {
+                      setDlgState(() {
+                        selectedRegionId = val;
+                        if (val != null) {
+                          final r = regBox.get(val);
+                          selectedRegionNombre = r?['nombre']?.toString();
+                        } else {
+                          selectedRegionNombre = null;
+                        }
+                      });
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.teal, foregroundColor: Colors.white),
+              onPressed: () async {
+                final nombre = controller.text.trim();
+                if (nombre.isNotEmpty) {
+                  await StorageService.editarZona(id, nombre, selectedRegionId ?? '', selectedRegionNombre ?? '');
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  onSaved();
+                }
+              },
+              child: const Text('Guardar Cambios'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class LoginScreen extends StatefulWidget {
+  final Function(String username) onLoginSuccess;
+
+  const LoginScreen({super.key, required this.onLoginSuccess});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _userController = TextEditingController();
+  final _tokenController = TextEditingController();
+  String? _errorMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkMagicLinkActivation();
+    });
+  }
+
+  void _checkMagicLinkActivation() {
+    try {
+      final uri = Uri.base;
+      final queryParams = uri.queryParameters;
+      final tokenParam = queryParams['t'] ?? queryParams['token'];
+
+      if (tokenParam != null && tokenParam.isNotEmpty) {
+        try {
+          final plaintext = decryptPayload(tokenParam);
+          final parts = plaintext.split('|');
+          if (parts.length != 2) throw Exception('Invalid payload format');
+          final user = parts[0];
+          final seed = parts[1];
+
+          if (user.isNotEmpty && seed.isNotEmpty) {
+            final configBox = Hive.box('abasto_config_storage');
+            configBox.put('seed_$user', seed);
+            configBox.put('totp_secret_seed', seed);
+            configBox.put('active_operator_name', user);
+            configBox.put('current_logged_operator', user);
+            configBox.put('is_linked', false);
+            configBox.flush();
+
+            final usuariosBox = Hive.box('abasto_usuarios_storage');
+            usuariosBox.put(user, {
+              'username': user,
+              'password': '',
+              'secret2FA': seed,
+              'estadoActivo': true,
+              'fechaAlta': DateTime.now().toIso8601String(),
+            });
+            usuariosBox.flush();
+          } else {
+            throw Exception('Missing user or seed fields in decoded payload');
+          }
+        } catch (decryptionError) {
+          StorageService.registrarAuditoriaGlobal(
+            'ERROR_CIFRADO_TOKEN_GLOBAL',
+            'Decryption or payload corruption failed for token: $tokenParam',
+            'global',
+            'TokenError',
+            0.0,
+          );
+        }
+      }
+    } catch (e) {
+      // General error fallback
+    }
+  }
+
+  @override
+  void dispose() {
+    _userController.dispose();
+    _tokenController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Center(
+        child: SingleChildScrollView(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 400),
+            padding: const EdgeInsets.all(24),
+            margin: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.1),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+              border: Border.all(
+                color: isDark ? Colors.white12 : Colors.grey.shade200,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 70,
+                    height: 70,
+                    decoration: BoxDecoration(
+                      color: Colors.orange,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: const Icon(Icons.volunteer_activism, size: 48, color: Colors.white),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Bienvenido/a',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                    color: isDark ? Colors.white : Colors.black87,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Ponga sus credenciales',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: isDark ? Colors.white60 : Colors.black54,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<Box>(
+                  valueListenable: Hive.box('abasto_config_storage').listenable(),
+                  builder: (context, configBox, _) {
+                    final isLinked = configBox.get('is_linked') ?? true;
+                    if (!isLinked) {
+                      final seed = configBox.get('totp_secret_seed')?.toString() ?? 'JBSWY3DPEHPK3PXP';
+                      final user = configBox.get('active_operator_name')?.toString() ?? 'Gestor';
+                      final cleanSeed = seed.replaceAll('=', '');
+                      final otpUriStr = 'otpauth://totp/Abasto:$user?secret=$cleanSeed&issuer=ProyectoAbasto';
+
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 16.0),
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.orange,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          ),
+                          icon: const Icon(Icons.qr_code_scanner, size: 20),
+                          label: const Text('Vincular con Google Authenticator'),
+                          onPressed: () async {
+                            final uri = Uri.parse(otpUriStr);
+                            try {
+                              if (await canLaunchUrl(uri)) {
+                                await launchUrl(uri, mode: LaunchMode.externalApplication);
+                              } else {
+                                await launchUrl(uri, mode: LaunchMode.externalApplication);
+                              }
+                            } catch (_) {}
+                            configBox.put('is_linked', true);
+                            configBox.flush();
+                            setState(() {});
+                          },
+                        ),
+                      );
+                    }
+                    return const SizedBox.shrink();
+                  },
+                ),
+                const SizedBox(height: 24),
+                TextField(
+                  controller: _userController,
+                  textCapitalization: TextCapitalization.none,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    prefixIcon: const Icon(Icons.person),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: _tokenController,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    prefixIcon: const Icon(Icons.security),
+                    counterText: '',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                if (_errorMsg != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _errorMsg!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold),
+                  ),
+                ],
+                const SizedBox(height: 24),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.orange,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () {
+                    final user = _userController.text.trim();
+                    final token = _tokenController.text.trim();
+
+                    // Step A: Read entered Username and Key. If either is empty, reject immediately.
+                    if (user.isEmpty || token.isEmpty) {
+                      setState(() {
+                        _errorMsg = 'Complete todos los campos.';
+                        _tokenController.clear();
+                      });
+                      return;
+                    }
+
+                    // CRITICAL FIX: Restore developer bypass unconditionally at the top before seed evaluation
+                    if (user == 'admin' && token == '123456') {
+                      setState(() {
+                        _errorMsg = null;
+                      });
+                      final configBox = Hive.box('abasto_config_storage');
+                      configBox.put('active_operator_name', 'admin');
+                      configBox.put('current_logged_operator', 'admin');
+                      configBox.flush();
+                      widget.onLoginSuccess('admin');
+                      return;
+                    }
+
+                    // Step B: Fetch operator-specific seed 'seed_${user}' from 'abasto_config_storage' Hive box.
+                    final configBox = Hive.box('abasto_config_storage');
+                    final operatorSeed = configBox.get('seed_$user') ?? configBox.get('totp_secret_seed');
+
+                    if (operatorSeed == null || operatorSeed.toString().isEmpty) {
+                      setState(() {
+                        _errorMsg = 'Credenciales inválidas o usuario no registrado.';
+                        _tokenController.clear();
+                      });
+                      return;
+                    }
+
+                    // Step C: Cryptographic Matching against operator seed
+                    try {
+                      final cleanSeed = operatorSeed.toString().replaceAll('=', '');
+                      final expectedToken = OTP.generateTOTPCodeString(
+                        cleanSeed,
+                        DateTime.now().millisecondsSinceEpoch,
+                        length: 6,
+                        interval: 30,
+                        algorithm: Algorithm.SHA1,
+                        isGoogle: true,
+                      );
+
+                      if (token == expectedToken) {
+                        setState(() {
+                          _errorMsg = null;
+                        });
+                        configBox.put('active_operator_name', user);
+                        configBox.put('current_logged_operator', user);
+                        configBox.flush();
+                        widget.onLoginSuccess(user);
+                        return;
+                      } else {
+                        setState(() {
+                          _errorMsg = 'Identificador o código TOTP incorrecto.';
+                          _tokenController.clear();
+                        });
+                        return;
+                      }
+                    } catch (e) {
+                      setState(() {
+                        _errorMsg = 'Error al validar token criptográfico.';
+                        _tokenController.clear();
+                      });
+                      return;
+                    }
+                  },
+                  child: const Text('Ingresar', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class HomeScreen extends StatefulWidget {
+  final String currentUsuarioLogueado;
+  final bool isDarkMode;
+  final VoidCallback onThemeChanged;
+
+  const HomeScreen({
+    super.key,
+    required this.currentUsuarioLogueado,
+    required this.isDarkMode,
+    required this.onThemeChanged,
+  });
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  String? _selectedSemaforoId;
+  String? _selectedRegionFilter;
+  String? _selectedZonaFilter;
+
+  void _mostrarDialogoCrearSemaforo(BuildContext context) {
+    final nombreController = TextEditingController();
+    final descController = TextEditingController();
+    String? selectedRegionId;
+    String? selectedRegionNombre;
+    String? selectedZonaId;
+    String? selectedZonaNombre;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.warehouse, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Crear Nuevo Depósito / Semáforo',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nombreController,
+                  textCapitalization: TextCapitalization.sentences,
+                  autofocus: true,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    labelText: 'Nombre del Depósito',
+                    hintText: 'Ej. Depósito Norte, Comedor Sur',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: descController,
+                  textCapitalization: TextCapitalization.sentences,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    labelText: 'Descripción breve',
+                    hintText: 'Ej. Ubicado en calle principal, zona norte',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<Box>(
+                  valueListenable: Hive.box('abasto_regiones_storage').listenable(),
+                  builder: (context, regBox, _) {
+                    final keys = regBox.keys.toList();
+                    return DropdownButtonFormField<String>(
+                      initialValue: selectedRegionId,
+                      dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                      decoration: InputDecoration(
+                        labelText: 'Región (Opcional)',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      items: [
+                        const DropdownMenuItem<String>(value: null, child: Text('Sin Región / Ninguna')),
+                        ...keys.map((k) {
+                          final r = regBox.get(k);
+                          return DropdownMenuItem<String>(
+                            value: k.toString(),
+                            child: Text(r['nombre'] ?? ''),
+                          );
+                        }),
+                      ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedRegionId = val;
+                          if (val != null) {
+                            final r = regBox.get(val);
+                            selectedRegionNombre = r?['nombre']?.toString();
+                          } else {
+                            selectedRegionNombre = null;
+                          }
+                          selectedZonaId = null;
+                          selectedZonaNombre = null;
+                        });
+                      },
+                    );
+                  },
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<Box>(
+                  valueListenable: Hive.box('abasto_zonas_storage').listenable(),
+                  builder: (context, zonaBox, _) {
+                    final keys = zonaBox.keys.toList();
+                    final filteredKeys = keys.where((k) {
+                      final z = zonaBox.get(k);
+                      if (selectedRegionId == null || selectedRegionId!.isEmpty) return true;
+                      return z['regionId']?.toString() == selectedRegionId;
+                    }).toList();
+
+                    return DropdownButtonFormField<String>(
+                      initialValue: selectedZonaId,
+                      dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                      decoration: InputDecoration(
+                        labelText: 'Zona (Opcional)',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      items: [
+                        const DropdownMenuItem<String>(value: null, child: Text('Sin Zona / Ninguna')),
+                        ...filteredKeys.map((k) {
+                          final z = zonaBox.get(k);
+                          return DropdownMenuItem<String>(
+                            value: k.toString(),
+                            child: Text(z['nombre'] ?? ''),
+                          );
+                        }),
+                      ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedZonaId = val;
+                          if (val != null) {
+                            final z = zonaBox.get(val);
+                            selectedZonaNombre = z?['nombre']?.toString();
+                          } else {
+                            selectedZonaNombre = null;
+                          }
+                        });
+                      },
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final nombre = nombreController.text.trim();
+                final desc = descController.text.trim();
+                if (nombre.isNotEmpty) {
+                  final id = DateTime.now().millisecondsSinceEpoch.toString();
+                  await StorageService.guardarSemaforo(
+                    id,
+                    nombre,
+                    desc,
+                    selectedZonaId,
+                    selectedZonaNombre,
+                    selectedRegionId,
+                    selectedRegionNombre,
+                  );
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                    setState(() {
+                      _selectedSemaforoId = id;
+                    });
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Depósito "$nombre" creado con éxito.'),
+                        backgroundColor: Colors.green,
+                      ),
+                    );
+                  }
+                }
+              },
+              child: const Text('Crear'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoCrearDonante(BuildContext context) {
+    final nombreController = TextEditingController();
+    String tipoSeleccionado = 'Particular';
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.person_add, color: Colors.teal),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Registrar Nuevo Donante',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nombreController,
+                textCapitalization: TextCapitalization.sentences,
+                autofocus: true,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Nombre del Donante / Empresa',
+                  hintText: 'Ej. Juan Pérez o Supermercado Sol',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: tipoSeleccionado,
+                dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                decoration: InputDecoration(
+                  labelText: 'Tipo de Donante',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                items: ['Particular', 'Empresa'].map((tipo) {
+                  return DropdownMenuItem(
+                    value: tipo,
+                    child: Text(
+                      tipo,
+                      style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                    ),
+                  );
+                }).toList(),
+                onChanged: (val) {
+                  if (val != null) {
+                    setDialogState(() {
+                      tipoSeleccionado = val;
+                    });
+                  }
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.teal,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final nombre = nombreController.text.trim();
+                if (nombre.isNotEmpty) {
+                  await StorageService.guardarDonante(nombre, tipoSeleccionado);
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Donante "$nombre" ($tipoSeleccionado) registrado con éxito.'),
+                        backgroundColor: Colors.green,
+                      ),
+                    );
+                  }
+                }
+              },
+              child: const Text('Guardar Donante'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoEditarSemaforo(BuildContext context, String id, String nombreActual, String descActual) {
+    final semaforosBox = Hive.box('abasto_semaforos_storage');
+    final currentData = semaforosBox.get(id);
+    final nombreController = TextEditingController(text: nombreActual);
+    final descController = TextEditingController(text: descActual);
+
+    String? selectedRegionId = (currentData is Map && currentData['regionId'] != null && currentData['regionId'].toString().isNotEmpty) ? currentData['regionId'].toString() : null;
+    String? selectedRegionNombre = (currentData is Map) ? currentData['regionNombre']?.toString() : null;
+    String? selectedZonaId = (currentData is Map && currentData['zonaId'] != null && currentData['zonaId'].toString().isNotEmpty) ? currentData['zonaId'].toString() : null;
+    String? selectedZonaNombre = (currentData is Map) ? currentData['zonaNombre']?.toString() : null;
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.edit, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Editar Depósito / Semáforo',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nombreController,
+                  textCapitalization: TextCapitalization.sentences,
+                  autofocus: true,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    labelText: 'Nombre del Depósito',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: descController,
+                  textCapitalization: TextCapitalization.sentences,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    labelText: 'Descripción breve',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<Box>(
+                  valueListenable: Hive.box('abasto_regiones_storage').listenable(),
+                  builder: (context, regBox, _) {
+                    final keys = regBox.keys.toList();
+                    return DropdownButtonFormField<String>(
+                      initialValue: selectedRegionId,
+                      dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                      decoration: InputDecoration(
+                        labelText: 'Región (Opcional)',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      items: [
+                        const DropdownMenuItem<String>(value: null, child: Text('Sin Región / Ninguna')),
+                        ...keys.map((k) {
+                          final r = regBox.get(k);
+                          return DropdownMenuItem<String>(
+                            value: k.toString(),
+                            child: Text(r['nombre'] ?? ''),
+                          );
+                        }),
+                      ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedRegionId = val;
+                          if (val != null) {
+                            final r = regBox.get(val);
+                            selectedRegionNombre = r?['nombre']?.toString();
+                          } else {
+                            selectedRegionNombre = null;
+                          }
+                          selectedZonaId = null;
+                          selectedZonaNombre = null;
+                        });
+                      },
+                    );
+                  },
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<Box>(
+                  valueListenable: Hive.box('abasto_zonas_storage').listenable(),
+                  builder: (context, zonaBox, _) {
+                    final keys = zonaBox.keys.toList();
+                    final filteredKeys = keys.where((k) {
+                      final z = zonaBox.get(k);
+                      if (selectedRegionId == null || selectedRegionId!.isEmpty) return true;
+                      return z['regionId']?.toString() == selectedRegionId;
+                    }).toList();
+
+                    return DropdownButtonFormField<String>(
+                      initialValue: selectedZonaId,
+                      dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                      decoration: InputDecoration(
+                        labelText: 'Zona (Opcional)',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      items: [
+                        const DropdownMenuItem<String>(value: null, child: Text('Sin Zona / Ninguna')),
+                        ...filteredKeys.map((k) {
+                          final z = zonaBox.get(k);
+                          return DropdownMenuItem<String>(
+                            value: k.toString(),
+                            child: Text(z['nombre'] ?? ''),
+                          );
+                        }),
+                      ],
+                      onChanged: (val) {
+                        setDialogState(() {
+                          selectedZonaId = val;
+                          if (val != null) {
+                            final z = zonaBox.get(val);
+                            selectedZonaNombre = z?['nombre']?.toString();
+                          } else {
+                            selectedZonaNombre = null;
+                          }
+                        });
+                      },
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final nuevoNombre = nombreController.text.trim();
+                final nuevaDesc = descController.text.trim();
+                if (nuevoNombre.isNotEmpty) {
+                  await StorageService.editarSemaforo(
+                    id,
+                    nuevoNombre,
+                    nuevaDesc,
+                    selectedZonaId ?? '',
+                    selectedZonaNombre ?? '',
+                    selectedRegionId ?? '',
+                    selectedRegionNombre ?? '',
+                  );
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                    setState(() {});
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Depósito actualizado con éxito.'),
+                        backgroundColor: Colors.green,
+                      ),
+                    );
+                  }
+                }
+              },
+              child: const Text('Guardar'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _confirmarBorrarSemaforo(BuildContext context, String id, String nombre) {
+    if (Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() != 'admin') return;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+        title: Row(
+          children: [
+            const Icon(Icons.delete, color: Colors.red),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Eliminar Depósito',
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          '¿Estás seguro de eliminar el depósito "$nombre"? Se borrarán también todos los recursos registrados en él.',
+          style: TextStyle(color: isDark ? Colors.white70 : Colors.black87),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              await StorageService.borrarSemaforo(id);
+              if (dialogContext.mounted) {
+                Navigator.pop(dialogContext);
+                setState(() {
+                  _selectedSemaforoId = null;
+                });
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Depósito y sus recursos eliminados.'),
+                    backgroundColor: Colors.redAccent,
+                  ),
+                );
+              }
+            },
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _mostrarDialogoEditarProducto(BuildContext context, dynamic key, Map item) {
+    final nombreController = TextEditingController(text: item['nombre']?.toString() ?? '');
+    final cantidadController = TextEditingController(text: (item['cantidad'] as num?)?.toString() ?? '0');
+    
+    String selectedCategoria = item['categoria']?.toString() ?? 'Alimentos';
+    if (!['Alimentos', 'Ropa', 'Higiene', 'Ropa y Abrigo'].contains(selectedCategoria)) {
+      selectedCategoria = 'Alimentos';
+    }
+    
+    String selectedDonante = item['donanteNombre']?.toString() ?? 'Donante Anónimo';
+    final unidadMedida = item['unidad_medida']?.toString() ?? 'Unidades';
+    final semaforoId = item['semaforoId']?.toString() ?? 'global';
+    
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    String? errorMessage;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.edit, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Editar Producto: ${item['nombre']}',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: nombreController,
+                  textCapitalization: TextCapitalization.sentences,
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    labelText: 'Nombre del Producto',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  value: ['Alimentos', 'Ropa', 'Higiene'].contains(selectedCategoria) ? selectedCategoria : 'Alimentos',
+                  dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                  decoration: InputDecoration(
+                    labelText: 'Categoría',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'Alimentos', child: Text('Alimentos')),
+                    DropdownMenuItem(value: 'Ropa', child: Text('Ropa')),
+                    DropdownMenuItem(value: 'Higiene', child: Text('Higiene')),
+                  ],
+                  onChanged: (val) {
+                    if (val != null) {
+                      setDialogState(() {
+                        selectedCategoria = val;
+                      });
+                    }
+                  },
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: cantidadController,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  decoration: InputDecoration(
+                    labelText: 'Cantidad ($unidadMedida)',
+                    hintText: 'Ej. 10.5 o 10,5',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<Box>(
+                  valueListenable: Hive.box('abasto_donantes_storage').listenable(),
+                  builder: (context, donantesBox, _) {
+                    List<String> donantesList = ['Donante Anónimo'];
+                    for (var dKey in donantesBox.keys) {
+                      final donante = donantesBox.get(dKey);
+                      if (donante != null && donante is Map) {
+                        final nombre = donante['nombre']?.toString();
+                        final tipo = donante['tipo']?.toString();
+                        if (nombre != null && nombre.isNotEmpty) {
+                          donantesList.add('$nombre ($tipo)');
+                        }
+                      }
+                    }
+                    if (!donantesList.contains(selectedDonante)) {
+                      final match = donantesList.firstWhere(
+                        (d) => d.startsWith(selectedDonante),
+                        orElse: () => 'Donante Anónimo',
+                      );
+                      selectedDonante = match;
+                    }
+
+                    return DropdownButtonFormField<String>(
+                      value: selectedDonante,
+                      dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                      decoration: InputDecoration(
+                        labelText: 'Donante',
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      items: donantesList.map((d) {
+                        return DropdownMenuItem(
+                          value: d,
+                          child: Text(d, style: TextStyle(color: isDark ? Colors.white : Colors.black87)),
+                        );
+                      }).toList(),
+                      onChanged: (val) {
+                        if (val != null) {
+                          setDialogState(() {
+                            selectedDonante = val;
+                          });
+                        }
+                      },
+                    );
+                  },
+                ),
+                if (errorMessage != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    errorMessage!,
+                    style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final nombreNuevo = nombreController.text.trim();
+                final rawCantidad = cantidadController.text.trim().replaceAll(',', '.');
+                final cantidadNueva = double.tryParse(rawCantidad);
+
+                if (nombreNuevo.isEmpty) {
+                  setDialogState(() {
+                    errorMessage = 'El nombre no puede estar vacío.';
+                  });
+                  return;
+                }
+                if (cantidadNueva == null || cantidadNueva < 0) {
+                  setDialogState(() {
+                    errorMessage = 'Ingrese una cantidad válida.';
+                  });
+                  return;
+                }
+
+                final box = Hive.box('abasto_local_storage');
+                final existingMap = Map<dynamic, dynamic>.from(item);
+                
+                final nombreAnterior = existingMap['nombre']?.toString() ?? nombreNuevo;
+                final cantidadAnterior = (existingMap['cantidad'] as num?)?.toDouble() ?? 0.0;
+
+                existingMap['nombre'] = nombreNuevo;
+                existingMap['cantidad'] = cantidadNueva;
+                existingMap['categoria'] = selectedCategoria;
+                existingMap['donanteNombre'] = selectedDonante;
+
+                await box.put(key, existingMap);
+                await box.flush();
+
+                final detalle = 'Se editó el producto "$nombreAnterior" -> "$nombreNuevo" (Cant: $cantidadAnterior -> $cantidadNueva $unidadMedida, Cat: $selectedCategoria, Donante: $selectedDonante)';
+                await StorageService.registrarMovimiento(
+                  semaforoId,
+                  'EDITAR_PRODUCTO',
+                  nombreNuevo,
+                  cantidadNueva,
+                  detalle,
+                );
+
+                Navigator.pop(dialogContext);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Producto actualizado correctamente.'), backgroundColor: Colors.green),
+                );
+              },
+              child: const Text('Guardar Cambios'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _mostrarDialogoEgreso(BuildContext context, dynamic key, Map item) {
+    final nombreProducto = item['nombre']?.toString() ?? 'Producto';
+    final stockActual = (item['cantidad'] as num?)?.toDouble() ?? 0.0;
+    final cantidadController = TextEditingController();
+    final motivoController = TextEditingController();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    String? errorMessage;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+          title: Row(
+            children: [
+              const Icon(Icons.outbox_rounded, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Registrar Egreso de: $nombreProducto',
+                  style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Stock actual disponible: ${stockActual.toStringAsFixed(1)} un.',
+                style: TextStyle(
+                  color: isDark ? Colors.white70 : Colors.black54,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: cantidadController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                autofocus: true,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Cantidad a retirar',
+                  hintText: 'Ej. 5.0',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: motivoController,
+                textCapitalization: TextCapitalization.sentences,
+                style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+                decoration: InputDecoration(
+                  labelText: 'Destino o Motivo (Opcional)',
+                  hintText: 'Ej. Viandas del martes',
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              if (errorMessage != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  errorMessage!,
+                  style: const TextStyle(
+                    color: Colors.redAccent,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                final textVal = cantidadController.text.trim();
+                final retiro = double.tryParse(textVal);
+
+                if (retiro == null || retiro <= 0) {
+                  setDialogState(() {
+                    errorMessage = 'Ingrese una cantidad válida mayor a 0.';
+                  });
+                  return;
+                }
+
+                if (retiro > stockActual) {
+                  setDialogState(() {
+                    errorMessage = 'Stock insuficiente (Disponible: ${stockActual.toStringAsFixed(1)})';
+                  });
+                  return;
+                }
+
+                final box = Hive.box('abasto_local_storage');
+                final nuevoStock = stockActual - retiro;
+
+                if (nuevoStock <= 0) {
+                  await box.delete(key);
+                } else {
+                  final updated = Map<String, dynamic>.from(item);
+                  updated['cantidad'] = nuevoStock;
+                  await box.put(key, updated);
+                }
+                await box.flush();
+
+                // Registrar movimiento de egreso en el historial con el operador actual
+                final motivo = motivoController.text.trim();
+                final detalleEgreso = motivo.isEmpty ? 'Salida de stock' : motivo;
+                final unidadMedida = item['unidad_medida']?.toString() ?? 'Unidades';
+                await StorageService.registrarMovimiento(
+                  _selectedSemaforoId!,
+                  'EGRESO',
+                  nombreProducto,
+                  retiro,
+                  detalleEgreso,
+                  widget.currentUsuarioLogueado,
+                  null,
+                  unidadMedida,
+                );
+
+                if (dialogContext.mounted) {
+                  Navigator.pop(dialogContext);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('Egreso registrado por ${widget.currentUsuarioLogueado} (-${retiro.toStringAsFixed(1)} un.)'),
+                      backgroundColor: Colors.green,
+                    ),
+                  );
+                }
+              },
+              child: const Text('Confirmar Salida'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = widget.isDarkMode;
+
+    return SingleChildScrollView(
+      child: Padding(
+        padding: const EdgeInsets.all(24.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const SizedBox(height: 16),
+
+            // 1. PANEL DE CONTROL DINÁMICO DE DEPÓSITOS (ARRIBA DE TODO)
+            ValueListenableBuilder<Box>(
+              valueListenable: Hive.box('abasto_semaforos_storage').listenable(),
+              builder: (context, semaforosBox, _) {
+                final semaforoKeys = semaforosBox.keys.toList();
+
+                if (semaforoKeys.isEmpty) {
+                  return Container(
+                    padding: const EdgeInsets.all(24),
+                    decoration: BoxDecoration(
+                      color: isDark ? const Color(0xFF1E1E1E) : Colors.orange.shade50,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: Colors.orange, width: 1.5),
+                    ),
+                    child: Column(
+                      children: [
+                        const Icon(Icons.warehouse, size: 48, color: Colors.orange),
+                        const SizedBox(height: 12),
+                        Text(
+                          'No hay depósitos creados',
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                            color: isDark ? Colors.white : Colors.black87,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Crea tu primer depósito o semáforo para empezar a gestionar donaciones.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: isDark ? Colors.white60 : Colors.black54,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.orange,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          icon: const Icon(Icons.add_circle),
+                          label: const Text('Crear Primer Depósito'),
+                          onPressed: () => _mostrarDialogoCrearSemaforo(context),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                final filteredSemaforoKeys = semaforoKeys.where((key) {
+                  final sem = semaforosBox.get(key);
+                  if (sem == null || sem is! Map) return false;
+                  if (_selectedRegionFilter != null && _selectedRegionFilter!.isNotEmpty && _selectedRegionFilter != 'all') {
+                    if (sem['regionId']?.toString() != _selectedRegionFilter) return false;
+                  }
+                  if (_selectedZonaFilter != null && _selectedZonaFilter!.isNotEmpty && _selectedZonaFilter != 'all') {
+                    if (sem['zonaId']?.toString() != _selectedZonaFilter) return false;
+                  }
+                  return true;
+                }).toList();
+
+                final effectiveKeys = filteredSemaforoKeys.isNotEmpty ? filteredSemaforoKeys : semaforoKeys;
+
+                if (_selectedSemaforoId == null || !effectiveKeys.contains(_selectedSemaforoId)) {
+                  _selectedSemaforoId = effectiveKeys.first.toString();
+                }
+
+                final currentSemaforo = semaforosBox.get(_selectedSemaforoId);
+                final currentNombre = currentSemaforo?['nombre']?.toString() ?? 'Depósito';
+                final currentDesc = currentSemaforo?['descripcion']?.toString() ?? '';
+                final currentRegionNombre = currentSemaforo?['regionNombre']?.toString() ?? '';
+                final currentZonaNombre = currentSemaforo?['zonaNombre']?.toString() ?? '';
+
+                return Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: isDark ? Colors.white24 : Colors.grey.shade300,
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(Icons.warehouse, color: Colors.orange, size: 28),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  currentNombre,
+                                  style: TextStyle(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.bold,
+                                    color: isDark ? Colors.white : Colors.black87,
+                                  ),
+                                ),
+                                if (currentDesc.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    currentDesc,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontStyle: FontStyle.italic,
+                                      color: isDark ? Colors.white60 : Colors.black54,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (currentRegionNombre.isNotEmpty || currentZonaNombre.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Center(
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              if (currentRegionNombre.isNotEmpty)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.orange.withValues(alpha: 0.15),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: Colors.orange.shade300, width: 0.8),
+                                  ),
+                                  child: Text(
+                                    'Región: $currentRegionNombre',
+                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.orange),
+                                  ),
+                                ),
+                              if (currentZonaNombre.isNotEmpty)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.teal.withValues(alpha: 0.15),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: Colors.teal.shade300, width: 0.8),
+                                  ),
+                                  child: Text(
+                                    'Zona: $currentZonaNombre',
+                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.teal),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(foregroundColor: Colors.orange),
+                            icon: const Icon(Icons.edit, size: 16),
+                            label: const Text('Editar'),
+                            onPressed: () => _mostrarDialogoEditarSemaforo(
+                              context,
+                              _selectedSemaforoId!,
+                              currentNombre,
+                              currentDesc,
+                            ),
+                          ),
+                          if (Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() == 'admin') ...[
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(foregroundColor: Colors.redAccent),
+                              icon: const Icon(Icons.delete, size: 16),
+                              label: const Text('Eliminar'),
+                              onPressed: () => _confirmarBorrarSemaforo(
+                                context,
+                                _selectedSemaforoId!,
+                                currentNombre,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const Divider(height: 24),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          SizedBox(
+                            width: 200,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: isDark ? const Color(0xFF2A2A2A) : Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: isDark ? Colors.white12 : Colors.grey.shade300,
+                                ),
+                              ),
+                              child: DropdownButtonHideUnderline(
+                                child: DropdownButton<String>(
+                                  value: _selectedSemaforoId,
+                                  isExpanded: true,
+                                  dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                                  items: effectiveKeys.map((key) {
+                                    final semaforo = semaforosBox.get(key);
+                                    final nombre = semaforo?['nombre']?.toString() ?? 'Sin nombre';
+                                    return DropdownMenuItem<String>(
+                                      value: key.toString(),
+                                      child: Text(
+                                        nombre,
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          color: isDark ? Colors.white : Colors.black87,
+                                        ),
+                                      ),
+                                    );
+                                  }).toList(),
+                                  onChanged: (val) {
+                                    if (val != null) {
+                                      setState(() {
+                                        _selectedSemaforoId = val;
+                                      });
+                                    }
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.orange,
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                                icon: const Icon(Icons.add, size: 18),
+                                label: const Text('Depósito'),
+                                onPressed: () => _mostrarDialogoCrearSemaforo(context),
+                              ),
+                              const SizedBox(width: 8),
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.teal,
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                                icon: const Icon(Icons.person_add, size: 18),
+                                label: const Text('Donante'),
+                                onPressed: () => _mostrarDialogoCrearDonante(context),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+                },
+              ),
+
+            const SizedBox(height: 24),
+
+            // 2. BOTONES DE CARGA (EN EL MEDIO)
+            Text(
+              '¿Qué tipo de donación estás gestionando?',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                color: isDark ? Colors.white : Colors.black87,
+              ),
+            ),
+            const SizedBox(height: 24),
+
+            _buildGiantButton(
+              context: context,
+              icon: '🍎',
+              label: 'Alimentos',
+              color: isDark ? const Color(0xFF2A1B15) : Colors.orange.shade50,
+              borderColor: Colors.orange,
+              onPressed: _selectedSemaforoId == null
+                  ? null
+                  : () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => FormularioScreen(
+                            categoria: 'Alimentos',
+                            semaforoId: _selectedSemaforoId!,
+                            operador: widget.currentUsuarioLogueado,
+                          ),
+                        ),
+                      );
+                    },
+            ),
+            const SizedBox(height: 16),
+
+            _buildGiantButton(
+              context: context,
+              icon: '👕',
+              label: 'Ropa y Abrigo',
+              color: isDark ? const Color(0xFF152238) : Colors.blue.shade50,
+              borderColor: Colors.blue,
+              onPressed: _selectedSemaforoId == null
+                  ? null
+                  : () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => FormularioScreen(
+                            categoria: 'Ropa',
+                            semaforoId: _selectedSemaforoId!,
+                            operador: widget.currentUsuarioLogueado,
+                          ),
+                        ),
+                      );
+                    },
+            ),
+            const SizedBox(height: 16),
+
+            _buildGiantButton(
+              context: context,
+              icon: '🧼',
+              label: 'Higiene y Limpieza',
+              color: isDark ? const Color(0xFF112A26) : Colors.teal.shade50,
+              borderColor: Colors.teal,
+              onPressed: _selectedSemaforoId == null
+                  ? null
+                  : () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => FormularioScreen(
+                            categoria: 'Higiene',
+                            semaforoId: _selectedSemaforoId!,
+                            operador: widget.currentUsuarioLogueado,
+                          ),
+                        ),
+                      );
+                    },
+            ),
+            const SizedBox(height: 32),
+
+            // 3. SEMÁFORO / INVENTARIO (ABAJO DE LOS BOTONES)
+            _selectedSemaforoId == null
+                ? Container(
+                    padding: const EdgeInsets.all(24),
+                    alignment: Alignment.center,
+                    child: Text(
+                      'Selecciona o crea un depósito para ver sus suministros.',
+                      style: TextStyle(color: isDark ? Colors.white60 : Colors.black54),
+                    ),
+                  )
+                : ValueListenableBuilder<Box>(
+                    valueListenable: Hive.box('abasto_semaforos_storage').listenable(),
+                    builder: (context, semaforosBox, _) {
+                      final currentSemaforo = semaforosBox.get(_selectedSemaforoId);
+                      final currentNombre = currentSemaforo?['nombre']?.toString() ?? 'Depósito';
+                      final currentDesc = currentSemaforo?['descripcion']?.toString() ?? '';
+
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            currentNombre,
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                              color: isDark ? Colors.white : Colors.black87,
+                            ),
+                          ),
+                          if (currentDesc.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              currentDesc,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontStyle: FontStyle.italic,
+                                color: isDark ? Colors.white60 : Colors.black54,
+                              ),
+                            ),
+                          ],
+                          const Divider(height: 24),
+
+                          ValueListenableBuilder<Box>(
+                            valueListenable: Hive.box('abasto_local_storage').listenable(),
+                            builder: (context, box, _) {
+                              final allKeys = box.keys.toList();
+                              final filteredKeys = allKeys.where((key) {
+                                final item = box.get(key);
+                                if (item == null || item is! Map) return false;
+                                return item['semaforoId']?.toString() == _selectedSemaforoId;
+                              }).toList();
+
+                              filteredKeys.sort((a, b) {
+                                final itemA = box.get(a);
+                                final itemB = box.get(b);
+                                final fechaA = itemA is Map ? (itemA['fechaIngreso']?.toString() ?? '') : '';
+                                final fechaB = itemB is Map ? (itemB['fechaIngreso']?.toString() ?? '') : '';
+                                if (fechaA.isNotEmpty && fechaB.isNotEmpty) {
+                                  return fechaB.compareTo(fechaA);
+                                }
+                                return b.toString().compareTo(a.toString());
+                              });
+
+                              if (filteredKeys.isEmpty) {
+                                return Container(
+                                  padding: const EdgeInsets.all(32),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: isDark ? Colors.white12 : Colors.grey.shade300,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    'Depósito sin suministros registrados.',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      color: isDark ? Colors.white60 : Colors.black54,
+                                    ),
+                                  ),
+                                );
+                              }
+
+                              return ListView.builder(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                itemCount: filteredKeys.length,
+                                itemBuilder: (context, index) {
+                                  final key = filteredKeys[index];
+                                  final item = box.get(key);
+                                  if (item == null || item is! Map) return const SizedBox.shrink();
+
+                                  final nombre = item['nombre']?.toString() ?? 'Sin nombre';
+                                  final cantidad = (item['cantidad'] as num?)?.toDouble() ?? 0.0;
+                                  final categoria = item['categoria']?.toString() ?? 'General';
+                                  final donante = item['donanteNombre']?.toString() ?? 'Donante Anónimo';
+                                  
+                                  final Color statusColor;
+                                  final IconData statusIcon;
+                                  if (cantidad <= 5.0) {
+                                    statusColor = Colors.red;
+                                    statusIcon = Icons.error_outline;
+                                  } else if (cantidad <= 15.0) {
+                                    statusColor = Colors.amber;
+                                    statusIcon = Icons.warning_amber_rounded;
+                                  } else {
+                                    statusColor = Colors.green;
+                                    statusIcon = Icons.check_circle_outline;
+                                  }
+
+                                  return Card(
+                                    margin: const EdgeInsets.symmetric(vertical: 6),
+                                    elevation: 2,
+                                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12),
+                                      side: BorderSide(
+                                        color: statusColor.withValues(alpha: 0.5),
+                                        width: 1.5,
+                                      ),
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(12.0),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              CircleAvatar(
+                                                backgroundColor: statusColor.withValues(alpha: 0.2),
+                                                child: Icon(
+                                                  statusIcon,
+                                                  color: statusColor,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 12),
+                                              Expanded(
+                                                child: Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  children: [
+                                                    Text(
+                                                      nombre,
+                                                      style: TextStyle(
+                                                        fontWeight: FontWeight.bold,
+                                                        fontSize: 16,
+                                                        color: isDark ? Colors.white : Colors.black87,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(height: 4),
+                                                    Text(
+                                                      'Categoría: $categoria • Donante: $donante',
+                                                      style: TextStyle(
+                                                        color: isDark ? Colors.white60 : Colors.black54,
+                                                        fontSize: 12,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 12),
+                                          Row(
+                                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                            children: [
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 12,
+                                                  vertical: 6,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: statusColor.withValues(alpha: 0.15),
+                                                  borderRadius: BorderRadius.circular(20),
+                                                ),
+                                                child: Text(
+                                                  '${cantidad.toStringAsFixed(1)} ${item['unidad_medida'] ?? 'un.'}',
+                                                  style: TextStyle(
+                                                    color: statusColor,
+                                                    fontWeight: FontWeight.bold,
+                                                  ),
+                                                ),
+                                              ),
+                                              Wrap(
+                                                spacing: 8,
+                                                runSpacing: 8,
+                                                alignment: WrapAlignment.end,
+                                                children: [
+                                                  ElevatedButton.icon(
+                                                    style: ElevatedButton.styleFrom(
+                                                      backgroundColor: Colors.orange.shade700,
+                                                      foregroundColor: Colors.white,
+                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                                    ),
+                                                    icon: const Icon(Icons.edit, size: 16),
+                                                    label: const Text('Editar'),
+                                                    onPressed: () => _mostrarDialogoEditarProducto(context, key, item),
+                                                  ),
+                                                  ElevatedButton.icon(
+                                                    style: ElevatedButton.styleFrom(
+                                                      backgroundColor: Colors.orange,
+                                                      foregroundColor: Colors.white,
+                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                                    ),
+                                                    icon: const Icon(Icons.outbox_rounded, size: 16),
+                                                    label: const Text('Registrar Salida'),
+                                                    onPressed: () => _mostrarDialogoEgreso(context, key, item),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+
+            const SizedBox(height: 32),
+
+            // 4. HISTORIAL DE MOVIMIENTOS RECIENTES
+            Text(
+              'Historial de Movimientos Recientes',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: isDark ? Colors.white : Colors.black87,
+              ),
+            ),
+            const SizedBox(height: 12),
+            ValueListenableBuilder<Box>(
+              valueListenable: Hive.box('abasto_historial_storage').listenable(),
+              builder: (context, historialBox, _) {
+                final allKeys = historialBox.keys.toList();
+                final filteredKeys = allKeys.where((key) {
+                  final item = historialBox.get(key);
+                  if (item == null || item is! Map) return false;
+                  final itemSemaforo = item['semaforoId']?.toString().toLowerCase() ?? '';
+                  if (_selectedSemaforoId == null) {
+                    return itemSemaforo == 'global';
+                  } else {
+                    return itemSemaforo == _selectedSemaforoId?.toLowerCase() || itemSemaforo == 'global';
+                  }
+                }).toList();
+
+                  filteredKeys.sort((a, b) => b.toString().compareTo(a.toString()));
+
+                  if (filteredKeys.isEmpty) {
+                    return Container(
+                      padding: const EdgeInsets.all(20),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: isDark ? Colors.white12 : Colors.grey.shade200,
+                        ),
+                      ),
+                      child: Text(
+                        'No hay movimientos o eventos registrados.',
+                        style: TextStyle(
+                          color: isDark ? Colors.white60 : Colors.black54,
+                        ),
+                      ),
+                    );
+                  }
+
+                  return ListView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    itemCount: filteredKeys.length,
+                    itemBuilder: (context, index) {
+                      final key = filteredKeys[index];
+                      final item = historialBox.get(key);
+                      if (item == null || item is! Map) return const SizedBox.shrink();
+
+                      final tipo = item['tipo']?.toString() ?? 'INGRESO';
+                      final producto = item['producto']?.toString() ?? 'Producto';
+                      final cantidad = (item['cantidad'] as num?)?.toDouble() ?? 0.0;
+                      final rawUnidad = item['unidad_medida']?.toString() ?? 'Unidades';
+                      final String suffix = switch (rawUnidad) {
+                        'Kilogramos (kg)' => 'kg',
+                        'Litros (L)' => 'L',
+                        'Pares' => 'pares',
+                        _ => rawUnidad.toLowerCase().contains('kg') ? 'kg' : rawUnidad.toLowerCase().contains('litr') ? 'L' : rawUnidad.toLowerCase().contains('par') ? 'pares' : 'un.',
+                      };
+                      final detalle = item['detalle']?.toString() ?? '';
+                      final operador = item['operador']?.toString() ?? 'Sistema';
+                      final fechaRaw = item['fecha']?.toString() ?? '';
+
+                      DateTime? parsedDate = DateTime.tryParse(fechaRaw);
+                      String fechaStr = parsedDate != null
+                          ? '${parsedDate.day.toString().padLeft(2, '0')}/${parsedDate.month.toString().padLeft(2, '0')}/${parsedDate.year} ${parsedDate.hour.toString().padLeft(2, '0')}:${parsedDate.minute.toString().padLeft(2, '0')}'
+                          : 'Reciente';
+
+                      Color actionColor = Colors.green;
+                      IconData actionIcon = Icons.arrow_upward;
+                      String amountText = '+${cantidad.toStringAsFixed(1)} $suffix';
+
+                      if (tipo == 'EGRESO') {
+                        actionColor = Colors.red;
+                        actionIcon = Icons.arrow_downward;
+                        amountText = '-${cantidad.toStringAsFixed(1)} $suffix';
+                      } else if (tipo == 'EDITAR_PRODUCTO') {
+                        actionColor = Colors.orange;
+                        actionIcon = Icons.edit_note;
+                        amountText = 'Editado';
+                      } else if (tipo == 'CREAR_DEPOSITO') {
+                        actionColor = Colors.blue;
+                        actionIcon = Icons.warehouse;
+                        amountText = 'Depósito';
+                      } else if (tipo == 'EDITAR_DEPOSITO') {
+                        actionColor = Colors.orange;
+                        actionIcon = Icons.edit_note;
+                        amountText = 'Edit Depósito';
+                      } else if (tipo == 'ELIMINAR_DEPOSITO') {
+                        actionColor = Colors.redAccent;
+                        actionIcon = Icons.delete_forever;
+                        amountText = 'Eliminado';
+                      } else if (tipo == 'CREAR_DONANTE') {
+                        actionColor = Colors.teal;
+                        actionIcon = Icons.favorite;
+                        amountText = 'Donante';
+                      } else if (tipo == 'EDITAR_DONANTE') {
+                        actionColor = Colors.teal.shade700;
+                        actionIcon = Icons.favorite;
+                        amountText = 'Donante Ed.';
+                      } else if (tipo == 'REGISTRAR_GESTOR') {
+                        actionColor = Colors.green;
+                        actionIcon = Icons.person;
+                        amountText = 'Gestor';
+                      } else if (tipo == 'REVOCAR_GESTOR') {
+                        actionColor = Colors.redAccent;
+                        actionIcon = Icons.block_rounded;
+                        amountText = 'Revocado';
+                      } else if (tipo == 'CREAR_REGION' || tipo == 'EDITAR_REGION' || tipo == 'ELIMINAR_REGION') {
+                        actionColor = tipo == 'ELIMINAR_REGION' ? Colors.redAccent : Colors.orange;
+                        actionIcon = Icons.public;
+                        amountText = 'Región';
+                      } else if (tipo == 'CREAR_ZONA' || tipo == 'EDITAR_ZONA' || tipo == 'ELIMINAR_ZONA') {
+                        actionColor = tipo == 'ELIMINAR_ZONA' ? Colors.redAccent : Colors.teal;
+                        actionIcon = Icons.place;
+                        amountText = 'Zona';
+                      }
+
+                      return Container(
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade50,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: isDark ? Colors.white10 : Colors.grey.shade200,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            CircleAvatar(
+                              radius: 16,
+                              backgroundColor: actionColor.withValues(alpha: 0.2),
+                              child: Icon(actionIcon, color: actionColor, size: 18),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        producto,
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14,
+                                          color: isDark ? Colors.white : Colors.black87,
+                                        ),
+                                      ),
+                                      Text(
+                                        amountText,
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14,
+                                          color: actionColor,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          'Op: $operador • $detalle',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: isDark ? Colors.white60 : Colors.black54,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      Text(
+                                        fechaStr,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: isDark ? Colors.white38 : Colors.black45,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGiantButton({
+    required BuildContext context,
+    required String icon,
+    required String label,
+    required Color color,
+    required Color borderColor,
+    required VoidCallback? onPressed,
+  }) {
+    final isDark = widget.isDarkMode;
+    final isEntry = onPressed != null;
+
+    return Opacity(
+      opacity: isEntry ? 1.0 : 0.5,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 100),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: borderColor, width: 2),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: onPressed,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 16.0),
+              child: Row(
+                children: [
+                  Text(icon, style: const TextStyle(fontSize: 40)),
+                  const SizedBox(width: 16),
+                  Flexible(
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(Icons.arrow_forward_ios, color: borderColor, size: 18),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+

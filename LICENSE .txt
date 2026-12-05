@@ -1,0 +1,69 @@
+================================================================================
+PROYECTO ABASTO — GESTIÓN SOCIAL LIBRE (GSL)
+Aviso de Derechos de Autor y Doble Licenciamiento (Dual Licensing)
+================================================================================
+
+Copyright (c) 2026 [Garialdi Santiago].
+Todos los derechos reservados.
+
+Este software ("Proyecto Abasto") es propiedad intelectual registrada ante la 
+Dirección Nacional del Derecho de Autor (DNDA) de la República Argentina bajo 
+el régimen de la Ley N° 11.723 y concordantes.
+
+--------------------------------------------------------------------------------
+1. MODELO DE DOBLE LICENCIAMIENTO
+--------------------------------------------------------------------------------
+
+Este código fuente se distribuye bajo un esquema de doble licenciamiento. Usted 
+puede utilizar, copiar, modificar y distribuir este software eligiendo UNA de 
+las siguientes dos opciones, según corresponda a su caso de uso:
+
+OPCIÓN A: Licencia Pública General de Affero de GNU v3.0 (AGPLv3) — Uso Comunitario
+--------------------------------------------------------------------------------
+Este programa es software libre: puede redistribuirlo y/o modificarlo bajo los 
+términos de la Licencia Pública General de Affero de GNU (GNU AGPLv3) publicada 
+por la Free Software Foundation, ya sea la versión 3 de la Licencia o (a su 
+elección) cualquier versión posterior.
+
+Condición clave (Copyleft de Red): Si usted modifica este software y lo ejecuta 
+en un servidor para brindar servicios a través de una red (incluyendo despliegues 
+como Aplicación Web Progresiva / PWA o acceso remoto), está legalmente obligado 
+a poner a disposición de todos los usuarios el código fuente completo de su 
+versión modificada bajo los mismos términos de la AGPLv3.
+
+Este programa se distribuye con la esperanza de que sea útil, pero SIN NINGUNA 
+GARANTÍA; sin siquiera la garantía implícita de COMERCIABILIDAD o IDONEIDAD 
+PARA UN PROPÓSITO PARTICULAR. Consulte la GNU AGPLv3 para más detalles.
+
+OPCIÓN B: Licencia Comercial Propietaria — Uso Empresarial e Institucional
+--------------------------------------------------------------------------------
+Si usted o su organización (empresas, entes gubernamentales, ONGs de gran escala 
+o integradores de software) desean utilizar Proyecto Abasto sin estar sujetos a 
+las obligaciones de reciprocidad y apertura de código de la GNU AGPLv3 (por 
+ejemplo, para integrar el código en sistemas propietarios cerrados, realizar 
+despliegues privados sin liberar modificaciones o acceder a módulos avanzados 
+como el Manager's Cloud Dashboard, hosting administrado y soporte técnico con 
+SLA), deben adquirir una Licencia Comercial escrita otorgada por el titular 
+de los derechos.
+
+Para consultas sobre licenciamiento comercial, soporte institucional y 
+soluciones en la nube, contacte a: [santiagogarialdi@gmail.com]
+
+--------------------------------------------------------------------------------
+2. RESERVA DE MARCA Y SIGNOS DISTINTIVOS
+--------------------------------------------------------------------------------
+
+El otorgamiento de la licencia AGPLv3 sobre el código fuente NO concede derechos, 
+licencias ni autorizaciones para utilizar los nombres comerciales, logotipos o 
+marcas registradas "Gestión Social Libre", "GSL" o "Proyecto Abasto" para 
+promocionar productos derivados sin el consentimiento previo y por escrito de su 
+titular (Ley de Marcas N° 22.362).
+
+--------------------------------------------------------------------------------
+3. TEXTO COMPLETO DE LA LICENCIA GNU AGPLv3
+--------------------------------------------------------------------------------
+
+El texto íntegro y vinculante de la Licencia Pública General de Affero de GNU v3.0 
+se encuentra disponible en el archivo LICENSE-AGPLv3.txt incluido en este mismo 
+repositorio, o en línea en:
+<https://www.gnu.org/licenses/agpl-3.0.html>
