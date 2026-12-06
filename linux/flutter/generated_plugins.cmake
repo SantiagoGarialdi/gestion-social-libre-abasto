@@ -3,6 +3,8 @@
 #
 
 list(APPEND FLUTTER_PLUGIN_LIST
+  app_links_linux
+  printing
   url_launcher_linux
 )
 

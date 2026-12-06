@@ -1,4 +1,4 @@
-﻿const CACHE_NAME = 'abasto-offline-v3';
+﻿const CACHE_NAME = 'abasto-offline-v7';
 const ASSETS = [
   './',
   './CNAME',
@@ -79,3 +79,7 @@ self.addEventListener('fetch', (event) => {
     })
   );
 });
+
+
+
+

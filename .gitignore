@@ -46,3 +46,14 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Supabase CLI temp
+supabase/.temp/
+
+
+supabase/.temp/
+
+
+.artifacts/
+supabase/.temp/
+

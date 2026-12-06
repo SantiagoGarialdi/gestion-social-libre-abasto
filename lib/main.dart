@@ -1,3 +1,4 @@
+﻿import 'services/cloud_sync_service.dart';
 // Copyright (c) 2026 Santiago Garialdi. All Rights Reserved. DNDA Argentina Registered.
 // Community & non-profit use licensed under GNU AGPLv3 (see LICENSE file).
 // Commercial, cloud & ESG/RSE data services require separate Commercial License (see NOTICE file).
@@ -14,6 +15,9 @@ import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_web_plugins/url_strategy.dart';
 import 'services/storage_service.dart';
 import 'screens/formulario_screen.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 
 final enc.Key _masterSecretKey = enc.Key.fromUtf8('AbastoSecureKey1234567890Project');
 
@@ -73,6 +77,8 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   usePathUrlStrategy();
   await StorageService.init();
+  await CloudSyncService.init();
+  await CloudSyncService.pullFromCloud();
 
   try {
     final tokenParam = getTokenParam();
@@ -126,9 +132,25 @@ class AbastoApp extends StatefulWidget {
 }
 
 class _AbastoAppState extends State<AbastoApp> {
-  bool _isDarkMode = false;
+    bool _isDarkMode = false;
+  bool _isSyncing = false; int _syncVersion = 0;
   String? _currentUsuarioLogueado;
   bool get _isAdmin => Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() == 'admin';
+
+  Future<void> _sincronizarConNube(BuildContext context) async {
+    if (_isSyncing) return;
+    setState(() => _isSyncing = true);
+    final ok = await CloudSyncService.syncAll();
+    if (mounted) {
+      setState(() { _isSyncing = false; if (ok) _syncVersion++; });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ok ? 'Sincronización con la nube completada.' : 'Sin internet. Datos guardados localmente.'),
+          backgroundColor: ok ? Colors.green : Colors.orange.shade800,
+        ),
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -200,16 +222,33 @@ class _AbastoAppState extends State<AbastoApp> {
           ),
           elevation: 2,
           actions: [
-            if (_currentUsuarioLogueado != null) ...[
+                        if (_currentUsuarioLogueado != null) ...[
+              IconButton(
+                icon: _isSyncing
+                    ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                    : const Icon(Icons.cloud_sync_rounded),
+                tooltip: 'Sincronizar con la Nube',
+                onPressed: _isSyncing ? null : () => _sincronizarConNube(context),
+              ),
               ValueListenableBuilder<Box>(
                 valueListenable: Hive.box('abasto_config_storage').listenable(),
                 builder: (context, configBox, _) {
                   final currentOp = configBox.get('current_logged_operator')?.toString() ?? _currentUsuarioLogueado ?? '';
                   if (currentOp == 'admin') {
-                    return IconButton(
-                      icon: const Icon(Icons.admin_panel_settings_rounded),
-                      tooltip: 'Gestión de Usuarios (2FA)',
-                      onPressed: () => _mostrarDialogoGestionUsuarios(context),
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          icon: const Icon(Icons.admin_panel_settings_rounded),
+                          tooltip: 'Gestión de Usuarios (2FA)',
+                          onPressed: () => _mostrarDialogoGestionUsuarios(context),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.picture_as_pdf_rounded),
+                          tooltip: 'Informe PDF y Cierre de Período',
+                          onPressed: () => _mostrarDialogoCierreYReporte(context),
+                        ),
+                      ],
                     );
                   }
                   return const SizedBox.shrink();
@@ -259,13 +298,12 @@ class _AbastoAppState extends State<AbastoApp> {
                     configBox.put('active_operator_name', username);
                     configBox.put('current_logged_operator', username);
                     configBox.flush();
-                    setState(() {
-                      _currentUsuarioLogueado = username;
-                    });
+                    setState(() { _currentUsuarioLogueado = username; });
+                    CloudSyncService.syncAll();
                   },
                 )
               : HomeScreen(
-                  key: ValueKey(_currentUsuarioLogueado),
+                  key: ValueKey(_syncVersion),
                   currentUsuarioLogueado: _currentUsuarioLogueado!,
                   isDarkMode: _isDarkMode,
                   onThemeChanged: _toggleTheme,
@@ -355,6 +393,7 @@ class _AbastoAppState extends State<AbastoApp> {
                           if (u.isNotEmpty) {
                             final autoSeed = _generateRandomBase32Seed();
                             await StorageService.guardarUsuario(u, '', autoSeed);
+                            CloudSyncService.pushToCloud();
                             userController.clear();
                             setDialogState(() {});
                             if (context.mounted) {
@@ -590,6 +629,357 @@ class _AbastoAppState extends State<AbastoApp> {
                                 ),
                               );
                             },
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: isDark ? Colors.grey.shade800 : Colors.grey.shade300,
+                    foregroundColor: isDark ? Colors.white : Colors.black87,
+                  ),
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cerrar'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<Uint8List> _generarPdfBytes() async {
+    final pdf = pw.Document();
+
+    final semaforosBox = Hive.box('abasto_semaforos_storage');
+    final resourcesBox = Hive.box('abasto_local_storage');
+    final historialBox = Hive.box('abasto_historial_storage');
+    final donantesBox = Hive.box('abasto_donantes_storage');
+    final usuariosBox = Hive.box('abasto_usuarios_storage');
+
+    final timestamp = DateTime.now().toIso8601String();
+
+    pdf.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(32),
+        build: (pw.Context context) {
+          return [
+            pw.Header(
+              level: 0,
+              child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text('Gestión Social Libre: Abasto', style: pw.TextStyle(fontSize: 22, fontWeight: pw.FontWeight.bold)),
+                  pw.SizedBox(height: 4),
+                  pw.Text('Informe Oficial de Gestión y Auditoría', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold, color: PdfColors.orange800)),
+                  pw.SizedBox(height: 8),
+                  pw.Text('Fecha de Generación: $timestamp', style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
+                  pw.Text('Firma de Auditoría / Administrador: admin', style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
+                ],
+              ),
+            ),
+            pw.SizedBox(height: 16),
+            pw.Text('Sección 1: Inventario Actual por Depósito', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.SizedBox(height: 8),
+            ...semaforosBox.keys.map((semKey) {
+              final sem = semaforosBox.get(semKey);
+              if (sem == null || sem is! Map) return pw.SizedBox.shrink();
+              final semName = sem['nombre']?.toString() ?? 'Depósito';
+              final region = sem['regionNombre']?.toString() ?? 'Sin Región';
+              final zona = sem['zonaNombre']?.toString() ?? 'Sin Zona';
+
+              final items = resourcesBox.values.where((item) => item is Map && item['semaforoId']?.toString() == semKey.toString()).toList();
+
+              return pw.Container(
+                margin: const pw.EdgeInsets.only(bottom: 12),
+                padding: const pw.EdgeInsets.all(8),
+                decoration: pw.BoxDecoration(
+                  border: pw.Border.all(color: PdfColors.grey400),
+                  borderRadius: const pw.BorderRadius.all(pw.Radius.circular(6)),
+                ),
+                child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text('Depósito: $semName (Región: $region | Zona: $zona)', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11)),
+                    pw.SizedBox(height: 6),
+                    if (items.isEmpty)
+                      pw.Text('Sin productos en inventario.', style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey600))
+                    else
+                      pw.Table.fromTextArray(
+                        headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 9),
+                        cellStyle: const pw.TextStyle(fontSize: 9),
+                        headers: ['Producto', 'Cantidad', 'Unidad', 'Categoría', 'Donante', 'Estado'],
+                        data: items.map((item) {
+                          final cant = (item['cantidad'] as num?)?.toDouble() ?? 0.0;
+                          final status = cant <= 5.0 ? 'Crítico' : (cant <= 15.0 ? 'Atención' : 'Óptimo');
+                          return [
+                            item['nombre']?.toString() ?? '',
+                            cant.toStringAsFixed(1),
+                            item['unidad_medida']?.toString() ?? 'Unidades',
+                            item['categoria']?.toString() ?? '',
+                            item['donanteNombre']?.toString() ?? '',
+                            status,
+                          ];
+                        }).toList(),
+                      ),
+                  ],
+                ),
+              );
+            }),
+            pw.SizedBox(height: 16),
+            pw.Text('Sección 2: Historial Cronológico de Movimientos', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.SizedBox(height: 8),
+            (() {
+              final histKeys = historialBox.keys.toList();
+              final histList = histKeys.map((k) => historialBox.get(k)).where((h) => h is Map).cast<Map>().toList();
+              histList.sort((a, b) => (b['fecha']?.toString() ?? '').compareTo(a['fecha']?.toString() ?? ''));
+
+              if (histList.isEmpty) {
+                return pw.Text('No hay movimientos registrados.', style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey600));
+              }
+
+              return pw.Table.fromTextArray(
+                headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 9),
+                cellStyle: const pw.TextStyle(fontSize: 8),
+                headers: ['Fecha/Hora', 'Tipo', 'Depósito/ID', 'Producto', 'Cantidad', 'Operador', 'Detalle'],
+                data: histList.take(100).map((h) {
+                  return [
+                    h['fecha']?.toString().replaceAll('T', ' ').substring(0, 19) ?? '',
+                    h['tipo']?.toString() ?? '',
+                    h['semaforoId']?.toString() ?? '',
+                    h['producto']?.toString() ?? '',
+                    '${(h['cantidad'] as num?)?.toDouble().toStringAsFixed(1) ?? '0.0'} ${h['unidad_medida'] ?? ''}',
+                    h['operador']?.toString() ?? h['operador_nombre']?.toString() ?? '',
+                    h['detalle']?.toString() ?? '',
+                  ];
+                }).toList(),
+              );
+            })(),
+            pw.SizedBox(height: 16),
+            pw.Text('Sección 3: Donantes y Gestores Autorizados', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+            pw.SizedBox(height: 8),
+            pw.Text('Donantes:', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 10)),
+            ...donantesBox.keys.map((dKey) {
+              final d = donantesBox.get(dKey);
+              if (d == null || d is! Map) return pw.SizedBox.shrink();
+              return pw.Text('• ${d['nombre']} (${d['tipo']})', style: const pw.TextStyle(fontSize: 9));
+            }),
+            pw.SizedBox(height: 8),
+            pw.Text('Gestores y Operadores:', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 10)),
+            ...usuariosBox.keys.map((uKey) {
+              final u = usuariosBox.get(uKey);
+              if (u == null || u is! Map) return pw.SizedBox.shrink();
+              final activo = u['estadoActivo'] == true ? 'Activo' : 'Revocado';
+              return pw.Text('• ${u['username']} [$activo]', style: const pw.TextStyle(fontSize: 9));
+            }),
+          ];
+        },
+      ),
+    );
+
+    return pdf.save();
+  }
+
+  void _mostrarDialogoCierreYReporte(BuildContext context) {
+    if (Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() != 'admin') return;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    bool conservarHistorial = false;
+
+    final semaforosBox = Hive.box('abasto_semaforos_storage');
+    final resourcesBox = Hive.box('abasto_local_storage');
+    final historialBox = Hive.box('abasto_historial_storage');
+    final usuariosBox = Hive.box('abasto_usuarios_storage');
+
+    final warehousesCount = semaforosBox.length;
+    final stockItemsCount = resourcesBox.length;
+    final movementsCount = historialBox.length;
+    final activeOperatorsCount = usuariosBox.values.where((u) => u is Map && u['estadoActivo'] == true).length;
+
+    showDialog(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setDialogState) {
+            return AlertDialog(
+              backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              title: Row(
+                children: [
+                  const Icon(Icons.picture_as_pdf_rounded, color: Colors.orange),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Informe PDF y Cierre de Período',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 460,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Métricas del Período Actual',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                          color: isDark ? Colors.orangeAccent : Colors.orange,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade100,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: isDark ? Colors.white10 : Colors.grey.shade300),
+                        ),
+                        child: Column(
+                          children: [
+                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              const Text('Depósitos / Semáforos:', style: TextStyle(fontWeight: FontWeight.w600)),
+                              Text('$warehousesCount', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            ]),
+                            const Divider(height: 12),
+                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              const Text('Ítems de Stock Registrados:', style: TextStyle(fontWeight: FontWeight.w600)),
+                              Text('$stockItemsCount', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            ]),
+                            const Divider(height: 12),
+                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              const Text('Movimientos en Historial:', style: TextStyle(fontWeight: FontWeight.w600)),
+                              Text('$movementsCount', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            ]),
+                            const Divider(height: 12),
+                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              const Text('Gestores Activos:', style: TextStyle(fontWeight: FontWeight.w600)),
+                              Text('$activeOperatorsCount', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            ]),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.orange,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        icon: const Icon(Icons.picture_as_pdf_rounded, size: 18),
+                        label: const Text('Descargar / Imprimir Informe PDF'),
+                        onPressed: () async {
+                          try {
+                            final pdfBytes = await _generarPdfBytes();
+                            await Printing.layoutPdf(
+                              onLayout: (PdfPageFormat format) async => pdfBytes,
+                              name: 'Abasto_Informe_Auditoria_${DateTime.now().millisecondsSinceEpoch}.pdf',
+                            );
+                          } catch (e) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Error al generar PDF: $e'), backgroundColor: Colors.red),
+                              );
+                            }
+                          }
+                        },
+                      ),
+                      const Divider(height: 32),
+                      Text(
+                        'Cierre y Reseteo de Datos',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                          color: isDark ? Colors.redAccent : Colors.red,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Por defecto, se realiza un reseteo completo: el historial se limpia de la pantalla y queda permanentemente respaldado en el informe PDF.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: isDark ? Colors.grey.shade400 : Colors.grey.shade700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      CheckboxListTile(
+                        title: const Text('Conservar historial global archivado'),
+                        value: conservarHistorial,
+                        activeColor: Colors.orange,
+                        contentPadding: EdgeInsets.zero,
+                        onChanged: (val) {
+                          if (val != null) {
+                            setDialogState(() {
+                              conservarHistorial = val;
+                            });
+                          }
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.red.shade700,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: const Text('Ejecutar Reseteo'),
+                        onPressed: () {
+                          showDialog(
+                            context: context,
+                            builder: (confirmContext) => AlertDialog(
+                              backgroundColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                              title: const Text('Confirmar Cierre y Reseteo'),
+                              content: Text(
+                                '¿Estás seguro de ejecutar el reseteo del período? Esta acción limpiará el inventario, depósitos, donantes, zonas y regiones${conservarHistorial ? '' : ' junto con todo el historial (el historial será limpiado de la pantalla, estando respaldado permanentemente en el informe PDF)'}.',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(confirmContext),
+                                  child: const Text('Cancelar'),
+                                ),
+                                ElevatedButton(
+                                  style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                                  onPressed: () async {
+                                    Navigator.pop(confirmContext);
+                                    Navigator.pop(dialogContext);
+
+                                    await StorageService.realizarCierreYReseteo(conservarHistorial: conservarHistorial);
+                                    await CloudSyncService.pushToCloud();
+
+                                    setState(() {
+                                      _syncVersion++;
+                                    });
+
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(
+                                          content: Text('Cierre de período y reseteo ejecutados con éxito.'),
+                                          backgroundColor: Colors.green,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                  child: const Text('Confirmar Reseteo'),
+                                ),
+                              ],
+                            ),
                           );
                         },
                       ),
@@ -3232,10 +3622,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                             ],
                                           ),
                                           const SizedBox(height: 12),
-                                          Row(
-                                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              Container(
+                                          LayoutBuilder(
+                                            builder: (ctx, constraints) {
+                                              final badgeWidget = Container(
                                                 padding: const EdgeInsets.symmetric(
                                                   horizontal: 12,
                                                   vertical: 6,
@@ -3251,11 +3640,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                                     fontWeight: FontWeight.bold,
                                                   ),
                                                 ),
-                                              ),
-                                              Wrap(
+                                              );
+
+                                              final buttonsWidget = Wrap(
                                                 spacing: 8,
                                                 runSpacing: 8,
-                                                alignment: WrapAlignment.end,
+                                                alignment: WrapAlignment.center,
                                                 children: [
                                                   ElevatedButton.icon(
                                                     style: ElevatedButton.styleFrom(
@@ -3280,8 +3670,27 @@ class _HomeScreenState extends State<HomeScreen> {
                                                     onPressed: () => _mostrarDialogoEgreso(context, key, item),
                                                   ),
                                                 ],
-                                              ),
-                                            ],
+                                              );
+
+                                              if (constraints.maxWidth < 520) {
+                                                return Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                                  children: [
+                                                    badgeWidget,
+                                                    const SizedBox(height: 10),
+                                                    buttonsWidget,
+                                                  ],
+                                                );
+                                              } else {
+                                                return Row(
+                                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                  children: [
+                                                    badgeWidget,
+                                                    buttonsWidget,
+                                                  ],
+                                                );
+                                              }
+                                            },
                                           ),
                                         ],
                                       ),
@@ -3559,5 +3968,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 }
+
+
+
+
+
 
 

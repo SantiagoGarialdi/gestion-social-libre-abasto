@@ -404,4 +404,41 @@ class StorageService {
     }
     return false;
   }
+
+  // Realiza cierre de período y reseteo controlado de datos
+  static Future<void> realizarCierreYReseteo({required bool conservarHistorial}) async {
+    final resourcesBox = Hive.box(_boxName);
+    final semaforosBox = Hive.box(_semaforosBoxName);
+    final donantesBox = Hive.box(_donantesBoxName);
+    final zonasBox = Hive.box(_zonasBoxName);
+    final regionesBox = Hive.box(_regionesBoxName);
+    final historialBox = Hive.box(_historialBoxName);
+
+    await resourcesBox.clear();
+    await semaforosBox.clear();
+    await donantesBox.clear();
+    await zonasBox.clear();
+    await regionesBox.clear();
+
+    if (conservarHistorial) {
+      await registrarAuditoriaGlobal(
+        'CIERRE_PERIODO',
+        'Cierre de período ejecutado con conservación de historial global archivado',
+        'global',
+        'CierrePeriodo',
+        0.0,
+      );
+    } else {
+      await historialBox.clear();
+    }
+
+    await resourcesBox.flush();
+    await semaforosBox.flush();
+    await donantesBox.flush();
+    await zonasBox.flush();
+    await regionesBox.flush();
+    await historialBox.flush();
+
+    print('🔄 [CIERRE DE PERÍODO] Reseteo ejecutado. Conservar historial: $conservarHistorial');
+  }
 }
