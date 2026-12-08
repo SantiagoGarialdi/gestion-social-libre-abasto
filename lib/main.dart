@@ -786,10 +786,17 @@ class _AbastoAppState extends State<AbastoApp> {
     return pdf.save();
   }
 
+  Future<void> _generarInformePDF() async {
+    final pdfBytes = await _generarPdfBytes();
+    await Printing.layoutPdf(
+      onLayout: (PdfPageFormat format) async => pdfBytes,
+      name: 'Abasto_Informe_Auditoria_${DateTime.now().millisecondsSinceEpoch}.pdf',
+    );
+  }
+
   void _mostrarDialogoCierreYReporte(BuildContext context) {
     if (Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() != 'admin') return;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    bool conservarHistorial = false;
 
     final semaforosBox = Hive.box('abasto_semaforos_storage');
     final resourcesBox = Hive.box('abasto_local_storage');
@@ -885,11 +892,7 @@ class _AbastoAppState extends State<AbastoApp> {
                         label: const Text('Descargar / Imprimir Informe PDF'),
                         onPressed: () async {
                           try {
-                            final pdfBytes = await _generarPdfBytes();
-                            await Printing.layoutPdf(
-                              onLayout: (PdfPageFormat format) async => pdfBytes,
-                              name: 'Abasto_Informe_Auditoria_${DateTime.now().millisecondsSinceEpoch}.pdf',
-                            );
+                            await _generarInformePDF();
                           } catch (e) {
                             if (context.mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
@@ -901,33 +904,93 @@ class _AbastoAppState extends State<AbastoApp> {
                       ),
                       const Divider(height: 32),
                       Text(
-                        'Cierre y Reseteo de Datos',
+                        'Cierre de Período y Opciones de Cierre',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 15,
-                          color: isDark ? Colors.redAccent : Colors.red,
+                          color: isDark ? Colors.orangeAccent : Colors.orange.shade800,
                         ),
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'Por defecto, se realiza un reseteo completo: el historial se limpia de la pantalla y queda permanentemente respaldado en el informe PDF.',
+                        'Elige el modo de cierre de período. En ambos casos se genera el informe PDF oficial y se conservan siempre los catálogos operativos (Gestores, Donantes, Regiones, Zonas y Comedores/Depósitos).',
                         style: TextStyle(
                           fontSize: 12,
                           color: isDark ? Colors.grey.shade400 : Colors.grey.shade700,
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      CheckboxListTile(
-                        title: const Text('Conservar historial global archivado'),
-                        value: conservarHistorial,
-                        activeColor: Colors.orange,
-                        contentPadding: EdgeInsets.zero,
-                        onChanged: (val) {
-                          if (val != null) {
-                            setDialogState(() {
-                              conservarHistorial = val;
-                            });
-                          }
+                      const SizedBox(height: 16),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.teal.shade700,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        icon: const Icon(Icons.check_circle_rounded, size: 18),
+                        label: const Text('Cerrar Mes y Generar PDF (Conservar Stock)'),
+                        onPressed: () {
+                          showDialog(
+                            context: context,
+                            builder: (confirmContext) => AlertDialog(
+                              backgroundColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                              title: const Text('Confirmar Cierre de Período (Conservar Stock)'),
+                              content: const Text(
+                                '¿Estás seguro de cerrar el período? Se generará el informe PDF oficial y se limpiará únicamente el historial de movimientos. El stock actual y todos los catálogos (Gestores, Donantes, Regiones, Zonas y Depósitos) se conservarán intactos.',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(confirmContext),
+                                  child: const Text('Cancelar'),
+                                ),
+                                ElevatedButton(
+                                  style: ElevatedButton.styleFrom(backgroundColor: Colors.teal, foregroundColor: Colors.white),
+                                  onPressed: () async {
+                                    Navigator.pop(confirmContext);
+                                    Navigator.pop(dialogContext);
+
+                                    try {
+                                      await _generarInformePDF();
+                                    } catch (e) {
+                                      print('Error generando informe PDF en cierre de período: $e');
+                                    }
+
+                                    final historialBox = Hive.box('abasto_historial_storage');
+                                    await historialBox.clear();
+                                    await historialBox.flush();
+
+                                    await StorageService.registrarAuditoriaGlobal(
+                                      'APERTURA_PERIODO',
+                                      'Cierre mensual ejecutado. Saldo de inventario y catálogos vigentes conservados.',
+                                      'global',
+                                      'Cierre de Período',
+                                      0.0,
+                                    );
+
+                                    try {
+                                      await CloudSyncService.pushToCloud();
+                                    } catch (e) {
+                                      print('Error sincronizando cierre a la nube: $e');
+                                    }
+
+                                    setState(() {
+                                      _syncVersion++;
+                                    });
+
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(
+                                          content: Text('Cierre de período ejecutado. Stock y catálogos conservados.'),
+                                          backgroundColor: Colors.green,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                  child: const Text('Confirmar Cierre'),
+                                ),
+                              ],
+                            ),
+                          );
                         },
                       ),
                       const SizedBox(height: 12),
@@ -939,15 +1002,15 @@ class _AbastoAppState extends State<AbastoApp> {
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
                         icon: const Icon(Icons.refresh_rounded, size: 18),
-                        label: const Text('Ejecutar Reseteo'),
+                        label: const Text('Cerrar Mes y Vaciar Stock en Cero'),
                         onPressed: () {
                           showDialog(
                             context: context,
                             builder: (confirmContext) => AlertDialog(
                               backgroundColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
-                              title: const Text('Confirmar Cierre y Reseteo'),
-                              content: Text(
-                                '¿Estás seguro de ejecutar el reseteo del período? Esta acción limpiará el inventario, depósitos, donantes, zonas y regiones${conservarHistorial ? '' : ' junto con todo el historial (el historial será limpiado de la pantalla, estando respaldado permanentemente en el informe PDF)'}.',
+                              title: const Text('Confirmar Cierre y Vaciar Stock'),
+                              content: const Text(
+                                '¿Estás seguro de cerrar el período y vaciar el stock en cero? Se generará el informe PDF oficial y se limpiarán el historial de movimientos y el inventario actual. Los catálogos (Gestores, Donantes, Regiones, Zonas y Depósitos) se conservarán intactos.',
                               ),
                               actions: [
                                 TextButton(
@@ -960,8 +1023,32 @@ class _AbastoAppState extends State<AbastoApp> {
                                     Navigator.pop(confirmContext);
                                     Navigator.pop(dialogContext);
 
-                                    await StorageService.realizarCierreYReseteo(conservarHistorial: conservarHistorial);
-                                    await CloudSyncService.pushToCloud();
+                                    try {
+                                      await _generarInformePDF();
+                                    } catch (e) {
+                                      print('Error generando informe PDF en cierre de período: $e');
+                                    }
+
+                                    final historialBox = Hive.box('abasto_historial_storage');
+                                    final resourcesBox = Hive.box('abasto_local_storage');
+                                    await historialBox.clear();
+                                    await resourcesBox.clear();
+                                    await historialBox.flush();
+                                    await resourcesBox.flush();
+
+                                    await StorageService.registrarAuditoriaGlobal(
+                                      'APERTURA_PERIODO_SIN_STOCK',
+                                      'Cierre mensual ejecutado con vaciado de stock en cero. Catálogos vigentes conservados.',
+                                      'global',
+                                      'Cierre de Período sin Stock',
+                                      0.0,
+                                    );
+
+                                    try {
+                                      await CloudSyncService.pushToCloud();
+                                    } catch (e) {
+                                      print('Error sincronizando cierre a la nube: $e');
+                                    }
 
                                     setState(() {
                                       _syncVersion++;
@@ -970,13 +1057,13 @@ class _AbastoAppState extends State<AbastoApp> {
                                     if (context.mounted) {
                                       ScaffoldMessenger.of(context).showSnackBar(
                                         const SnackBar(
-                                          content: Text('Cierre de período y reseteo ejecutados con éxito.'),
+                                          content: Text('Cierre de período ejecutado. Stock vaciado en cero y catálogos conservados.'),
                                           backgroundColor: Colors.green,
                                         ),
                                       );
                                     }
                                   },
-                                  child: const Text('Confirmar Reseteo'),
+                                  child: const Text('Confirmar y Vaciar Stock'),
                                 ),
                               ],
                             ),
@@ -1134,6 +1221,64 @@ class _AbastoAppState extends State<AbastoApp> {
                     },
                   ),
                 ),
+                if (_isAdmin) ...[
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.redAccent,
+                      side: BorderSide(color: Colors.redAccent.withOpacity(0.5)),
+                    ),
+                    icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+                    label: const Text('Resetear Lista de Donantes'),
+                    onPressed: () {
+                      showDialog(
+                        context: context,
+                        builder: (confirmContext) => AlertDialog(
+                          backgroundColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                          title: const Text('Confirmar Reseteo de Donantes'),
+                          content: const Text('¿Estás seguro de resetear la lista completa de donantes? Esta acción borrará todos los donantes registrados y no se puede deshacer.'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(confirmContext),
+                              child: const Text('Cancelar'),
+                            ),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                              onPressed: () async {
+                                Navigator.pop(confirmContext);
+                                final donantesBox = Hive.box('abasto_donantes_storage');
+                                await donantesBox.clear();
+                                await donantesBox.flush();
+                                await StorageService.registrarAuditoriaGlobal(
+                                  'RESET_DONANTES',
+                                  'Lista de donantes reseteada por administrador',
+                                  'global',
+                                  'Donantes',
+                                  0.0,
+                                );
+                                try {
+                                  await CloudSyncService.pushToCloud();
+                                } catch (e) {
+                                  print('Error sincronizando reseteo de donantes: $e');
+                                }
+                                setDialogState(() {});
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('Lista de donantes reseteada con éxito.'),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                }
+                              },
+                              child: const Text('Sí, Resetear Donantes'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ],
               ],
             ),
           ),
@@ -1577,10 +1722,71 @@ class _AbastoAppState extends State<AbastoApp> {
                       );
                     },
                   ),
+                  if (_isAdmin) ...[
+                  const Divider(height: 24),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.redAccent,
+                      side: BorderSide(color: Colors.redAccent.withOpacity(0.5)),
+                    ),
+                    icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+                    label: const Text('Resetear Zonas y Regiones'),
+                    onPressed: () {
+                      showDialog(
+                        context: context,
+                        builder: (confirmContext) => AlertDialog(
+                          backgroundColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+                          title: const Text('Confirmar Reseteo de Zonas y Regiones'),
+                          content: const Text('¿Estás seguro de resetear todas las zonas y regiones? Esta acción borrará la configuración geográfica registrada y no se puede deshacer.'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(confirmContext),
+                              child: const Text('Cancelar'),
+                            ),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                              onPressed: () async {
+                                Navigator.pop(confirmContext);
+                                final zonasBox = Hive.box('abasto_zonas_storage');
+                                final regionesBox = Hive.box('abasto_regiones_storage');
+                                await zonasBox.clear();
+                                await regionesBox.clear();
+                                await zonasBox.flush();
+                                await regionesBox.flush();
+                                await StorageService.registrarAuditoriaGlobal(
+                                  'RESET_REGIONES_ZONAS',
+                                  'Zonas y regiones reseteadas por administrador',
+                                  'global',
+                                  'Zonas/Regiones',
+                                  0.0,
+                                );
+                                try {
+                                  await CloudSyncService.pushToCloud();
+                                } catch (e) {
+                                  print('Error sincronizando reseteo de zonas y regiones: $e');
+                                }
+                                setDialogState(() {});
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('Zonas y regiones reseteadas con éxito.'),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                }
+                              },
+                              child: const Text('Sí, Resetear Zonas y Regiones'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                 ],
-              ),
+              ],
             ),
           ),
+        ),
           actions: [
             ElevatedButton(
               style: ElevatedButton.styleFrom(

@@ -405,8 +405,8 @@ class StorageService {
     return false;
   }
 
-  // Realiza cierre de período y reseteo controlado de datos
-  static Future<void> realizarCierreYReseteo({required bool conservarHistorial}) async {
+  // Realiza cierre de período y reseteo completo de datos operacionales e historial
+  static Future<void> realizarCierreYReseteo() async {
     final resourcesBox = Hive.box(_boxName);
     final semaforosBox = Hive.box(_semaforosBoxName);
     final donantesBox = Hive.box(_donantesBoxName);
@@ -419,18 +419,7 @@ class StorageService {
     await donantesBox.clear();
     await zonasBox.clear();
     await regionesBox.clear();
-
-    if (conservarHistorial) {
-      await registrarAuditoriaGlobal(
-        'CIERRE_PERIODO',
-        'Cierre de período ejecutado con conservación de historial global archivado',
-        'global',
-        'CierrePeriodo',
-        0.0,
-      );
-    } else {
-      await historialBox.clear();
-    }
+    await historialBox.clear();
 
     await resourcesBox.flush();
     await semaforosBox.flush();
@@ -439,6 +428,6 @@ class StorageService {
     await regionesBox.flush();
     await historialBox.flush();
 
-    print('🔄 [CIERRE DE PERÍODO] Reseteo ejecutado. Conservar historial: $conservarHistorial');
+    print('🔄 [CIERRE DE PERÍODO] Reseteo completo ejecutado. Todos los datos operacionales e historial limpiados.');
   }
 }
