@@ -30,6 +30,28 @@ String getBaseOrigin() {
   return base.origin;
 }
 
+String _limpiarDetalleMovimiento(Map h) {
+  final raw = h['detalle']?.toString() ?? '';
+  if (raw.isEmpty) return '';
+
+  if (raw.contains('->') || raw.contains('Cant:') || raw.contains('Cat:')) {
+    return raw
+        .replaceAll('Se editó el producto', 'Se actualizó la ficha de')
+        .replaceAll('Cant:', 'stock')
+        .replaceAll('Cat:', 'categoría')
+        .replaceAll('->', 'a');
+  }
+
+  if (raw.contains(' ingresó ')) {
+    final parts = raw.split(' ingresó ');
+    if (parts.length > 1) {
+      return 'Ingreso de ${parts[1]}';
+    }
+  }
+
+  return raw;
+}
+
 String encryptPayload(String username, String seed) {
   final cleanSeed = seed.replaceAll('=', '');
   final rawPayload = '$username|$cleanSeed';
@@ -653,6 +675,20 @@ class _AbastoAppState extends State<AbastoApp> {
     );
   }
 
+  String _formatearFechaHumana(String? rawFecha) {
+    if (rawFecha == null || rawFecha.isEmpty) return 'Sin fecha';
+    final parsedDate = DateTime.tryParse(rawFecha);
+    if (parsedDate != null) {
+      final day = parsedDate.day.toString().padLeft(2, '0');
+      final month = parsedDate.month.toString().padLeft(2, '0');
+      final year = parsedDate.year;
+      final hour = parsedDate.hour.toString().padLeft(2, '0');
+      final minute = parsedDate.minute.toString().padLeft(2, '0');
+      return '$day/$month/$year - $hour:$minute hs';
+    }
+    return rawFecha.length >= 19 ? rawFecha.replaceAll('T', ' ').substring(0, 19) : rawFecha;
+  }
+
   Future<Uint8List> _generarPdfBytes() async {
     final pdf = pw.Document();
 
@@ -662,7 +698,7 @@ class _AbastoAppState extends State<AbastoApp> {
     final donantesBox = Hive.box('abasto_donantes_storage');
     final usuariosBox = Hive.box('abasto_usuarios_storage');
 
-    final timestamp = DateTime.now().toIso8601String();
+    final timestamp = _formatearFechaHumana(DateTime.now().toIso8601String());
 
     pdf.addPage(
       pw.MultiPage(
@@ -759,10 +795,7 @@ class _AbastoAppState extends State<AbastoApp> {
                 },
                 data: histList.take(100).map((h) {
                   final fechaRaw = h['fecha']?.toString() ?? '';
-                  final parsedDate = DateTime.tryParse(fechaRaw);
-                  final fechaStr = parsedDate != null
-                      ? '${parsedDate.day.toString().padLeft(2, '0')}/${parsedDate.month.toString().padLeft(2, '0')}/${parsedDate.year} ${parsedDate.hour.toString().padLeft(2, '0')}:${parsedDate.minute.toString().padLeft(2, '0')} hs'
-                      : (fechaRaw.length >= 19 ? fechaRaw.replaceAll('T', ' ').substring(0, 19) : fechaRaw);
+                  final fechaStr = _formatearFechaHumana(fechaRaw);
 
                   final rawTipo = h['tipo']?.toString() ?? '';
                   final tipoStr = switch (rawTipo) {
@@ -797,14 +830,19 @@ class _AbastoAppState extends State<AbastoApp> {
                     }
                   }
 
+                  final rawUnidadPdf = h['unidad_medida']?.toString() ?? 'Unidades';
+                  final suffixPdf = StorageService.obtenerAbreviaturaUnidad(rawUnidadPdf);
+                  final cantidadStrPdf = '${(h['cantidad'] as num?)?.toDouble().toStringAsFixed(1) ?? '0.0'} $suffixPdf';
+                  final detalleStrPdf = _limpiarDetalleMovimiento(h);
+
                   return [
                     fechaStr,
                     tipoStr,
                     depositoStr,
                     h['producto']?.toString() ?? '',
-                    '${(h['cantidad'] as num?)?.toDouble().toStringAsFixed(1) ?? '0.0'} ${h['unidad_medida'] ?? ''}',
+                    cantidadStrPdf,
                     h['operador']?.toString() ?? h['operador_nombre']?.toString() ?? '',
-                    h['detalle']?.toString() ?? '',
+                    detalleStrPdf,
                   ];
                 }).toList(),
               );
@@ -816,7 +854,7 @@ class _AbastoAppState extends State<AbastoApp> {
             ...donantesBox.keys.map((dKey) {
               final d = donantesBox.get(dKey);
               if (d == null || d is! Map) return pw.SizedBox.shrink();
-              return pw.Text('• ${d['nombre']} (${d['tipo']})', style: const pw.TextStyle(fontSize: 9));
+              return pw.Text('- ${d['nombre']} (${d['tipo']})', style: const pw.TextStyle(fontSize: 9));
             }),
             pw.SizedBox(height: 8),
             pw.Text('Gestores y Operadores:', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 10)),
@@ -824,7 +862,7 @@ class _AbastoAppState extends State<AbastoApp> {
               final u = usuariosBox.get(uKey);
               if (u == null || u is! Map) return pw.SizedBox.shrink();
               final activo = u['estadoActivo'] == true ? 'Activo' : 'Revocado';
-              return pw.Text('• ${u['username']} [$activo]', style: const pw.TextStyle(fontSize: 9));
+              return pw.Text('- ${u['username']} [$activo]', style: const pw.TextStyle(fontSize: 9));
             }),
           ];
         },
@@ -3164,6 +3202,24 @@ class _HomeScreenState extends State<HomeScreen> {
                 
                 final nombreAnterior = existingMap['nombre']?.toString() ?? nombreNuevo;
                 final cantidadAnterior = (existingMap['cantidad'] as num?)?.toDouble() ?? 0.0;
+                final categoriaAnterior = existingMap['categoria']?.toString() ?? 'Alimentos';
+                final donanteAnterior = existingMap['donanteNombre']?.toString() ?? 'Donante Anónimo';
+
+                final suffixEdit = StorageService.obtenerAbreviaturaUnidad(unidadMedida);
+
+                List<String> cambios = [];
+                if (nombreAnterior != nombreNuevo) {
+                  cambios.add('se actualizó el nombre de "$nombreAnterior" a "$nombreNuevo"');
+                }
+                if (cantidadAnterior != cantidadNueva) {
+                  cambios.add('se ajustó el stock de $nombreNuevo de ${cantidadAnterior.toStringAsFixed(1)} $suffixEdit a ${cantidadNueva.toStringAsFixed(1)} $suffixEdit');
+                }
+                if (categoriaAnterior != selectedCategoria) {
+                  cambios.add('se cambió la categoría de $nombreNuevo a $selectedCategoria');
+                }
+                if (donanteAnterior != selectedDonante) {
+                  cambios.add('se actualizó el donante de $nombreNuevo a $selectedDonante');
+                }
 
                 existingMap['nombre'] = nombreNuevo;
                 existingMap['cantidad'] = cantidadNueva;
@@ -3173,7 +3229,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 await box.put(key, existingMap);
                 await box.flush();
 
-                final detalle = 'Se editó el producto "$nombreAnterior" -> "$nombreNuevo" (Cant: $cantidadAnterior -> $cantidadNueva $unidadMedida, Cat: $selectedCategoria, Donante: $selectedDonante)';
+                final detalle = cambios.isEmpty
+                    ? 'Se actualizó la ficha de $nombreNuevo (${cantidadNueva.toStringAsFixed(1)} $suffixEdit, Donante: $selectedDonante).'
+                    : cambios.length == 1
+                        ? '${cambios.first[0].toUpperCase()}${cambios.first.substring(1)}.'
+                        : 'Se actualizó la ficha de $nombreNuevo: ${cambios.join(', ')}.';
                 await StorageService.registrarMovimiento(
                   semaforoId,
                   'EDITAR_PRODUCTO',
@@ -3309,8 +3369,12 @@ class _HomeScreenState extends State<HomeScreen> {
                 await box.flush();
 
                 // Registrar movimiento de egreso en el historial con el operador actual
+                final rawUnidadEgreso = item['unidad_medida']?.toString() ?? 'Unidades';
+                final suffixEgreso = StorageService.obtenerAbreviaturaUnidad(rawUnidadEgreso);
                 final motivo = motivoController.text.trim();
-                final detalleEgreso = motivo.isEmpty ? 'Salida de stock' : motivo;
+                final detalleEgreso = motivo.isEmpty
+                    ? 'Entrega de ${retiro.toStringAsFixed(1)} $suffixEgreso de $nombreProducto.'
+                    : 'Entrega de ${retiro.toStringAsFixed(1)} $suffixEgreso de $nombreProducto ($motivo).';
                 final unidadMedida = item['unidad_medida']?.toString() ?? 'Unidades';
                 await StorageService.registrarMovimiento(
                   _selectedSemaforoId!,

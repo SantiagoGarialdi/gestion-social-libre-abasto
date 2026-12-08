@@ -293,6 +293,15 @@ class StorageService {
     print('📖 [HISTORIAL] Movimiento registrado: $tipo - $producto ($cantidad $unidadMedida) [Operador: $operadorNombre (ID: $operadorId), Detalle: $detalle]');
   }
 
+  static String obtenerAbreviaturaUnidad(String rawUnidad) {
+    return switch (rawUnidad) {
+      'Kilogramos (kg)' => 'kg',
+      'Litros (L)' => 'L',
+      'Pares' => 'pares',
+      _ => rawUnidad.toLowerCase().contains('kg') ? 'kg' : rawUnidad.toLowerCase().contains('litr') ? 'L' : rawUnidad.toLowerCase().contains('par') ? 'pares' : 'un.',
+    };
+  }
+
   // Guarda un insumo asociado a un semáforo específico, donante, unidad de medida y operador firmado dinámicamente
   static Future<void> guardarRecurso(
     String nombre,
@@ -340,6 +349,8 @@ class StorageService {
       }
     }
 
+    final suffix = obtenerAbreviaturaUnidad(normalizedUnidad);
+
     if (existingKey != null && existingData != null) {
       final currentCantidad = (existingData['cantidad'] as num?)?.toDouble() ?? 0.0;
       final newCantidad = currentCantidad + normalizedCantidad;
@@ -357,7 +368,7 @@ class StorageService {
       await box.put(existingKey, existingData);
       await box.flush();
 
-      final detalleIngreso = '$operadorNombre ingresó ${normalizedCantidad.toStringAsFixed(1)} $normalizedUnidad de $nombre (Donante: $donanteNombre) [Acumulado]';
+      final detalleIngreso = 'Ingreso de ${normalizedCantidad.toStringAsFixed(1)} $suffix de $nombre (Donante: $donanteNombre) [Acumulado].';
       await registrarMovimiento(semaforoId, 'INGRESO', nombre, normalizedCantidad, detalleIngreso, operadorNombre, operadorId, normalizedUnidad);
 
       print('📦 [ALMACENAMIENTO LOCAL] Actualizado con éxito (acumulado): $nombre - Nueva cantidad: $newCantidad $normalizedUnidad en categoría $categoria (Semáforo ID: $semaforoId, Donante: $donanteNombre, Operador: $operadorNombre)');
@@ -379,7 +390,7 @@ class StorageService {
       await box.flush();
 
       // Registrar movimiento de ingreso en el historial con detalle enriquecido y unidad de medida
-      final detalleIngreso = '$operadorNombre ingresó ${normalizedCantidad.toStringAsFixed(1)} $normalizedUnidad de $nombre (Donante: $donanteNombre)';
+      final detalleIngreso = 'Ingreso de ${normalizedCantidad.toStringAsFixed(1)} $suffix de $nombre (Donante: $donanteNombre).';
       await registrarMovimiento(semaforoId, 'INGRESO', nombre, normalizedCantidad, detalleIngreso, operadorNombre, operadorId, normalizedUnidad);
 
       // Auditoría técnica en la consola para comprobar el éxito del guardado
