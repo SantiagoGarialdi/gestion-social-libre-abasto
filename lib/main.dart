@@ -747,12 +747,60 @@ class _AbastoAppState extends State<AbastoApp> {
               return pw.Table.fromTextArray(
                 headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 9),
                 cellStyle: const pw.TextStyle(fontSize: 8),
-                headers: ['Fecha/Hora', 'Tipo', 'Depósito/ID', 'Producto', 'Cantidad', 'Operador', 'Detalle'],
+                headers: ['Fecha y Hora', 'Tipo', 'Depósito / Ámbito', 'Producto', 'Cantidad', 'Operador', 'Detalle'],
+                columnWidths: {
+                  0: const pw.FixedColumnWidth(75),
+                  1: const pw.FixedColumnWidth(70),
+                  2: const pw.FixedColumnWidth(80),
+                  3: const pw.FixedColumnWidth(75),
+                  4: const pw.FixedColumnWidth(55),
+                  5: const pw.FixedColumnWidth(70),
+                  6: const pw.FlexColumnWidth(1),
+                },
                 data: histList.take(100).map((h) {
+                  final fechaRaw = h['fecha']?.toString() ?? '';
+                  final parsedDate = DateTime.tryParse(fechaRaw);
+                  final fechaStr = parsedDate != null
+                      ? '${parsedDate.day.toString().padLeft(2, '0')}/${parsedDate.month.toString().padLeft(2, '0')}/${parsedDate.year} ${parsedDate.hour.toString().padLeft(2, '0')}:${parsedDate.minute.toString().padLeft(2, '0')} hs'
+                      : (fechaRaw.length >= 19 ? fechaRaw.replaceAll('T', ' ').substring(0, 19) : fechaRaw);
+
+                  final rawTipo = h['tipo']?.toString() ?? '';
+                  final tipoStr = switch (rawTipo) {
+                    'APERTURA_PERIODO' => 'Apertura de Período',
+                    'EDITAR_DEPOSITO' => 'Edición de Depósito',
+                    'CREAR_DEPOSITO' => 'Creación de Depósito',
+                    'ELIMINAR_DEPOSITO' => 'Eliminación de Depósito',
+                    'INGRESO' => 'Ingreso',
+                    'EGRESO' => 'Egreso',
+                    'EDITAR_PRODUCTO' => 'Edición de Producto',
+                    'CREAR_DONANTE' => 'Creación de Donante',
+                    'EDITAR_DONANTE' => 'Edición de Donante',
+                    'REGISTRAR_GESTOR' => 'Registro de Gestor',
+                    'REVOCAR_GESTOR' => 'Revocación de Gestor',
+                    'CREAR_REGION' => 'Creación de Región',
+                    'EDITAR_REGION' => 'Edición de Región',
+                    'ELIMINAR_REGION' => 'Eliminación de Región',
+                    'CREAR_ZONA' => 'Creación de Zona',
+                    'EDITAR_ZONA' => 'Edición de Zona',
+                    'ELIMINAR_ZONA' => 'Eliminación de Zona',
+                    _ => rawTipo.replaceAll('_', ' ').toLowerCase().split(' ').map((w) => w.isNotEmpty ? '${w[0].toUpperCase()}${w.substring(1)}' : '').join(' '),
+                  };
+
+                  final semId = h['semaforoId']?.toString().trim();
+                  String depositoStr = 'Sistema / General';
+                  if (semId != null && semId.isNotEmpty && semId.toLowerCase() != 'global') {
+                    final semData = semaforosBox.get(semId);
+                    if (semData != null && semData is Map) {
+                      depositoStr = semData['nombre']?.toString() ?? 'Depósito';
+                    } else {
+                      depositoStr = 'Depósito Eliminado';
+                    }
+                  }
+
                   return [
-                    h['fecha']?.toString().replaceAll('T', ' ').substring(0, 19) ?? '',
-                    h['tipo']?.toString() ?? '',
-                    h['semaforoId']?.toString() ?? '',
+                    fechaStr,
+                    tipoStr,
+                    depositoStr,
                     h['producto']?.toString() ?? '',
                     '${(h['cantidad'] as num?)?.toDouble().toStringAsFixed(1) ?? '0.0'} ${h['unidad_medida'] ?? ''}',
                     h['operador']?.toString() ?? h['operador_nombre']?.toString() ?? '',
