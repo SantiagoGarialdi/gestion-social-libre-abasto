@@ -14,6 +14,7 @@ import 'screens/formulario_screen.dart';
 import 'screens/login_screen.dart';
 import 'widgets/admin_gestion_dialogs.dart';
 import 'widgets/operaciones_dialogs.dart';
+import 'widgets/comedor_selector.dart';
 
 String getBaseOrigin() {
   final base = Uri.base;
@@ -764,169 +765,37 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ],
                       const SizedBox(height: 8),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(foregroundColor: Colors.orange),
-                            icon: const Icon(Icons.edit, size: 16),
-                            label: const Text('Editar'),
-                            onPressed: effectiveSemaforoId == null ? null : () => OperacionesDialogs.mostrarDialogoEditarSemaforo(
-                              context,
-                              effectiveSemaforoId,
-                              currentNombre,
-                              currentDesc,
-                            ),
-                          ),
-                          if (Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() == 'admin') ...[
-                            const SizedBox(width: 8),
-                            OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(foregroundColor: Colors.redAccent),
-                              icon: const Icon(Icons.delete, size: 16),
-                              label: const Text('Eliminar'),
-                              onPressed: effectiveSemaforoId == null ? null : () => OperacionesDialogs.confirmarBorrarSemaforo(
-                                context,
-                                effectiveSemaforoId,
-                                currentNombre,
-                                onDeleted: () {
-                                  final semaforosBox = Hive.box('abasto_semaforos_storage');
-                                  final configBox = Hive.box('abasto_config_storage');
-                                  final tombstones = configBox.get('deleted_tombstones_abasto_semaforos_storage');
-                                  List<String> tombstoneList = (tombstones is List) ? tombstones.map((e) => e.toString()).toList() : [];
-                                  final remainingKeys = semaforosBox.keys.map((k) => k.toString()).where((k) => !tombstoneList.contains(k)).toList();
-                                  _updateSelectedSemaforo(remainingKeys.isNotEmpty ? remainingKeys.first : null);
-                                },
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                      const Divider(height: 24),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        alignment: WrapAlignment.center,
-                        children: [
-                          SizedBox(
-                            width: 220,
-                            child: OutlinedButton(
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: isDark ? Colors.white : Colors.black87,
-                                backgroundColor: isDark ? const Color(0xFF2A2A2A) : Colors.white,
-                                side: BorderSide(color: isDark ? Colors.white24 : Colors.grey.shade300),
-                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                              ),
-                              onPressed: () {
-                                showDialog(
-                                  context: context,
-                                  builder: (dialogContext) => AlertDialog(
-                                    backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                                    title: Row(
-                                      children: [
-                                        const Icon(Icons.warehouse, color: Colors.orange),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Text(
-                                            'Seleccionar Depósito',
-                                            style: TextStyle(color: isDark ? Colors.white : Colors.black87),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    content: SizedBox(
-                                      width: 400,
-                                      height: 300,
-                                      child: ListView.builder(
-                                        itemCount: allActiveIds.length,
-                                        itemBuilder: (context, index) {
-                                          final idStr = allActiveIds[index];
-                                          final semaforo = activeSemaforosMap[idStr];
-                                          final nombre = semaforo?['nombre']?.toString() ?? 'Sin nombre';
-                                          final isSelected = idStr == effectiveSemaforoId;
-                                          return ListTile(
-                                            selected: isSelected,
-                                            selectedTileColor: Colors.orange.withValues(alpha: 0.15),
-                                            leading: Icon(
-                                              Icons.warehouse,
-                                              color: isSelected ? Colors.orange : (isDark ? Colors.white60 : Colors.black54),
-                                            ),
-                                            title: Text(
-                                              nombre,
-                                              style: TextStyle(
-                                                fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                                                color: isDark ? Colors.white : Colors.black87,
-                                              ),
-                                            ),
-                                            trailing: isSelected ? const Icon(Icons.check, color: Colors.orange) : null,
-                                            onTap: () {
-                                              Navigator.pop(dialogContext);
-                                              _updateSelectedSemaforo(idStr);
-                                            },
-                                          );
-                                        },
-                                      ),
-                                    ),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () => Navigator.pop(dialogContext),
-                                        child: const Text('Cancelar'),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      currentNombre,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        color: isDark ? Colors.white : Colors.black87,
-                                      ),
-                                    ),
-                                  ),
-                                  const Icon(Icons.arrow_drop_down, color: Colors.orange),
-                                ],
-                              ),
-                            ),
-                          ),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              ElevatedButton.icon(
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: Colors.orange,
-                                  foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                ),
-                                icon: const Icon(Icons.add, size: 18),
-                                label: const Text('Depósito'),
-                                onPressed: () => OperacionesDialogs.mostrarDialogoCrearSemaforo(context, onSemaforoSelected: (id) { if (id != null) _updateSelectedSemaforo(id); }),
-                              ),
-                              const SizedBox(width: 8),
-                              ElevatedButton.icon(
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: Colors.teal,
-                                  foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                ),
-                                icon: const Icon(Icons.person_add, size: 18),
-                                label: const Text('Donante'),
-                                onPressed: () => OperacionesDialogs.mostrarDialogoCrearDonante(context),
-                              ),
-                            ],
-                          ),
-                        ],
+                      ComedorSelector(
+                        activeSemaforosMap: activeSemaforosMap,
+                        effectiveSemaforoId: effectiveSemaforoId,
+                        isAdmin: Hive.box('abasto_config_storage').get('current_logged_operator')?.toString() == 'admin',
+                        isDark: isDark,
+                        onSelectSemaforo: (id) => _updateSelectedSemaforo(id),
+                        onCreateSemaforo: () => OperacionesDialogs.mostrarDialogoCrearSemaforo(
+                          context,
+                          onSemaforoSelected: (id) {
+                            if (id != null) _updateSelectedSemaforo(id);
+                          },
+                        ),
+                        onEditSemaforo: () => OperacionesDialogs.mostrarDialogoEditarSemaforo(
+                          context,
+                          effectiveSemaforoId!,
+                          currentNombre,
+                          currentDesc,
+                        ),
+                        onDeleteSemaforo: () => OperacionesDialogs.confirmarBorrarSemaforo(
+                          context,
+                          effectiveSemaforoId!,
+                          currentNombre,
+                          onDeleted: () {
+                            final semaforosBox = Hive.box('abasto_semaforos_storage');
+                            final configBox = Hive.box('abasto_config_storage');
+                            final tombstones = configBox.get('deleted_tombstones_abasto_semaforos_storage');
+                            List<String> tombstoneList = (tombstones is List) ? tombstones.map((e) => e.toString()).toList() : [];
+                            final remainingKeys = semaforosBox.keys.map((k) => k.toString()).where((k) => !tombstoneList.contains(k)).toList();
+                            _updateSelectedSemaforo(remainingKeys.isNotEmpty ? remainingKeys.first : null);
+                          },
+                        ),
                       ),
                     ],
                   ),
