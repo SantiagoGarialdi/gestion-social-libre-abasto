@@ -3,6 +3,9 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:hive_flutter/hive_flutter.dart';
 import 'cloud_sync_service.dart';
 import 'raciones_service.dart';
+import '../models/semaforo_model.dart';
+import '../models/recurso_model.dart';
+import '../models/movimiento_model.dart';
 
 class StorageService {
   static const String _boxName = 'abasto_local_storage';
@@ -39,14 +42,16 @@ class StorageService {
   // Inicializa el almacenamiento IndexedDB permanente en Web y cajas independientes
   static Future<void> init() async {
     await Hive.initFlutter();
-    await Hive.openBox(_boxName);
-    await Hive.openBox(_configBoxName);
-    await Hive.openBox(_semaforosBoxName);
-    await Hive.openBox(_donantesBoxName);
-    await Hive.openBox(_historialBoxName);
-    await Hive.openBox(_usuariosBoxName);
-    await Hive.openBox(_zonasBoxName);
-    await Hive.openBox(_regionesBoxName);
+    await Future.wait([
+      Hive.openBox(_boxName),
+      Hive.openBox(_configBoxName),
+      Hive.openBox(_semaforosBoxName),
+      Hive.openBox(_donantesBoxName),
+      Hive.openBox(_historialBoxName),
+      Hive.openBox(_usuariosBoxName),
+      Hive.openBox(_zonasBoxName),
+      Hive.openBox(_regionesBoxName),
+    ]);
 
     try {
       final configBox = Hive.box(_configBoxName);
@@ -357,6 +362,146 @@ class StorageService {
     print('🗑️ [SEMÁFOROS] Depósito $id eliminado junto con sus recursos e historial asociados.');
   }
 
+  // Typed query & persistence methods for SemaforoModel, RecursoModel, MovimientoModel
+  static List<SemaforoModel> getSemaforos() {
+    try {
+      if (!Hive.isBoxOpen(_semaforosBoxName)) return [];
+      final box = Hive.box(_semaforosBoxName);
+
+      List<String> tombstones = [];
+      if (Hive.isBoxOpen(_configBoxName)) {
+        final configBox = Hive.box(_configBoxName);
+        final existingTombstones = configBox.get('deleted_tombstones_$_semaforosBoxName');
+        if (existingTombstones is List) {
+          tombstones = existingTombstones.map((e) => e.toString()).toList();
+        }
+      }
+
+      final List<SemaforoModel> list = [];
+      for (final key in box.keys) {
+        final keyStr = key.toString();
+        if (tombstones.contains(keyStr)) continue;
+        final data = box.get(key);
+        if (data is Map) {
+          list.add(SemaforoModel.fromMap(data, keyStr));
+        }
+      }
+      return list;
+    } catch (e) {
+      print('Error getting semaforos: $e');
+      return [];
+    }
+  }
+
+  static SemaforoModel? getSemaforoById(String id) {
+    try {
+      if (!Hive.isBoxOpen(_semaforosBoxName)) return null;
+
+      if (Hive.isBoxOpen(_configBoxName)) {
+        final configBox = Hive.box(_configBoxName);
+        final existingTombstones = configBox.get('deleted_tombstones_$_semaforosBoxName');
+        if (existingTombstones is List && existingTombstones.map((e) => e.toString()).contains(id)) {
+          return null;
+        }
+      }
+
+      final box = Hive.box(_semaforosBoxName);
+      final data = box.get(id);
+      if (data is Map) {
+        return SemaforoModel.fromMap(data, id);
+      }
+    } catch (e) {
+      print('Error getting semaforo by id $id: $e');
+    }
+    return null;
+  }
+
+  static Future<void> guardarSemaforoModel(SemaforoModel model) async {
+    final box = Hive.box(_semaforosBoxName);
+    final map = model.toMap();
+    map['originPlatform'] = map['originPlatform'] ?? _deviceOrigin;
+    map['originOperator'] = map['originOperator'] ?? _currentOperator;
+    await box.put(model.id, map);
+    await box.flush();
+    CloudSyncService.triggerSilentPush();
+  }
+
+  static List<RecursoModel> getRecursosPorSemaforo(String semaforoId) {
+    try {
+      if (!Hive.isBoxOpen(_boxName)) return [];
+      final box = Hive.box(_boxName);
+
+      List<String> tombstones = [];
+      if (Hive.isBoxOpen(_configBoxName)) {
+        final configBox = Hive.box(_configBoxName);
+        final existingTombstones = configBox.get('deleted_tombstones_$_boxName');
+        if (existingTombstones is List) {
+          tombstones = existingTombstones.map((e) => e.toString()).toList();
+        }
+      }
+
+      final List<RecursoModel> list = [];
+      for (final key in box.keys) {
+        final keyStr = key.toString();
+        if (tombstones.contains(keyStr)) continue;
+        final data = box.get(key);
+        if (data is Map) {
+          final recurso = RecursoModel.fromMap(data, keyStr);
+          if (recurso.semaforoId == semaforoId) {
+            list.add(recurso);
+          }
+        }
+      }
+      return list;
+    } catch (e) {
+      print('Error getting recursos por semaforo $semaforoId: $e');
+      return [];
+    }
+  }
+
+  static List<MovimientoModel> getMovimientos({String? semaforoId}) {
+    try {
+      if (!Hive.isBoxOpen(_historialBoxName)) return [];
+      final box = Hive.box(_historialBoxName);
+
+      List<String> tombstones = [];
+      if (Hive.isBoxOpen(_configBoxName)) {
+        final configBox = Hive.box(_configBoxName);
+        final existingTombstones = configBox.get('deleted_tombstones_$_historialBoxName');
+        if (existingTombstones is List) {
+          tombstones = existingTombstones.map((e) => e.toString()).toList();
+        }
+      }
+
+      final List<MovimientoModel> list = [];
+      for (final key in box.keys) {
+        final keyStr = key.toString();
+        if (tombstones.contains(keyStr)) continue;
+        final data = box.get(key);
+        if (data is Map) {
+          final movimiento = MovimientoModel.fromMap(data, keyStr);
+          if (semaforoId == null || semaforoId.isEmpty || movimiento.semaforoId == semaforoId) {
+            list.add(movimiento);
+          }
+        }
+      }
+      return list;
+    } catch (e) {
+      print('Error getting movimientos: $e');
+      return [];
+    }
+  }
+
+  static Future<void> registrarMovimientoModel(MovimientoModel model) async {
+    final box = Hive.box(_historialBoxName);
+    final map = model.toMap();
+    map['originPlatform'] = map['originPlatform'] ?? _deviceOrigin;
+    map['originOperator'] = map['originOperator'] ?? _currentOperator;
+    await box.put(model.id, map);
+    await box.flush();
+    CloudSyncService.triggerSilentPush();
+  }
+
   static Future<void> guardarDonante(String nombre, String tipo) async {
     final box = Hive.box(_donantesBoxName);
     final id = DateTime.now().millisecondsSinceEpoch.toString();
@@ -572,7 +717,7 @@ class StorageService {
       if (item is Map) {
         final itemSemaforoId = item['semaforoId']?.toString();
         final itemName = item['nombre']?.toString().trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ') ?? '';
-        final itemUnidad = item['unidad_medida']?.toString() ?? 'Unidades';
+        final itemUnidad = item['unidad_medida']?.toString() ?? item['unidad']?.toString() ?? 'Unidades';
 
         if (itemSemaforoId == semaforoId && itemName == normalizedNombre && itemUnidad == normalizedUnidad) {
           existingKey = key;
@@ -599,6 +744,8 @@ class StorageService {
       existingData['isSynced'] = false;
       existingData['fechaIngreso'] = nowIso;
       existingData['ultimaActualizacion'] = nowIso;
+      existingData['unidad'] = normalizedUnidad;
+      existingData['unidad_medida'] = normalizedUnidad;
       if (categoria.isNotEmpty) {
         existingData['categoria'] = categoria;
       }
@@ -619,6 +766,7 @@ class StorageService {
         'semaforoId': semaforoId,
         'donanteNombre': donanteNombre,
         'unidad_medida': normalizedUnidad,
+        'unidad': normalizedUnidad,
         'operador_nombre': operadorNombre,
         'operador_id': operadorId,
         'operador': operadorNombre,
@@ -671,7 +819,6 @@ class StorageService {
     await donantesBox.clear();
     await zonasBox.clear();
     await regionesBox.clear();
-    await historialBox.clear();
 
     await resourcesBox.flush();
     await semaforosBox.flush();

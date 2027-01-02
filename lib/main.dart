@@ -15,6 +15,8 @@ import 'screens/login_screen.dart';
 import 'widgets/admin_gestion_dialogs.dart';
 import 'widgets/operaciones_dialogs.dart';
 import 'widgets/comedor_selector.dart';
+import 'widgets/historial_global_section.dart';
+import 'widgets/stock_comedor_panel.dart';
 
 String getBaseOrigin() {
   final base = Uri.base;
@@ -40,34 +42,39 @@ String? getTokenParam() {
   return token;
 }
 
+Future<void> _initCloudInBackground() async {
+  try {
+    await CloudSyncService.init();
+
+    final configBox = Hive.box('abasto_config_storage');
+    final bool alreadyMigrated = configBox.get('abasto_legacy_migrated_v1') == true;
+    if (!alreadyMigrated) {
+      await CloudSyncService.pushToCloud(forceAll: true);
+      await configBox.put('abasto_legacy_migrated_v1', true);
+      await configBox.flush();
+    }
+
+    await CloudSyncService.pullFromCloud();
+    for (final boxName in [
+      'abasto_local_storage',
+      'abasto_semaforos_storage',
+      'abasto_donantes_storage',
+      'abasto_historial_storage',
+      'abasto_usuarios_storage',
+      'abasto_zonas_storage',
+      'abasto_regiones_storage',
+    ]) {
+      if (Hive.isBoxOpen(boxName)) {
+        await Hive.box(boxName).flush();
+      }
+    }
+  } catch (_) {}
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   usePathUrlStrategy();
   await StorageService.init();
-  await CloudSyncService.init();
-
-  final configBox = Hive.box('abasto_config_storage');
-  final bool alreadyMigrated = configBox.get('abasto_legacy_migrated_v1') == true;
-  if (!alreadyMigrated) {
-    await CloudSyncService.pushToCloud(forceAll: true);
-    await configBox.put('abasto_legacy_migrated_v1', true);
-    await configBox.flush();
-  }
-
-  await CloudSyncService.pullFromCloud();
-  for (final boxName in [
-    'abasto_local_storage',
-    'abasto_semaforos_storage',
-    'abasto_donantes_storage',
-    'abasto_historial_storage',
-    'abasto_usuarios_storage',
-    'abasto_zonas_storage',
-    'abasto_regiones_storage',
-  ]) {
-    if (Hive.isBoxOpen(boxName)) {
-      await Hive.box(boxName).flush();
-    }
-  }
 
   try {
     final tokenParam = getTokenParam();
@@ -113,6 +120,8 @@ void main() async {
     // ignore
   }
 
+  _initCloudInBackground();
+
   runApp(const AbastoApp());
 }
 
@@ -124,10 +133,11 @@ class AbastoApp extends StatefulWidget {
 }
 
 class _AbastoAppState extends State<AbastoApp> {
-    bool _isDarkMode = false;
+  bool _isDarkMode = false;
   bool _isSyncing = false; int _syncVersion = 0;
   String? _currentUsuarioLogueado;
   bool _hasRemoteUpdates = false;
+  bool _isRemoteUpdateDialogOpen = false;
   bool get _isAdmin => Hive.box('abasto_config_storage').get('current_logged_operator')?.toString().trim().toLowerCase() == 'admin';
 
   String? _semaforoSeleccionadoId;
@@ -166,6 +176,88 @@ class _AbastoAppState extends State<AbastoApp> {
         ),
       );
     }
+  }
+
+  Future<void> _showRemoteUpdatesBlockingDialog(BuildContext context) async {
+    if (!mounted || !_isAdmin || _isSyncing || _isRemoteUpdateDialogOpen || _currentUsuarioLogueado == null) return;
+    _isRemoteUpdateDialogOpen = true;
+    if (!context.mounted) {
+      _isRemoteUpdateDialogOpen = false;
+      return;
+    }
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          backgroundColor: _isDarkMode ? const Color(0xFF1E1E1E) : Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          contentPadding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+          title: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.orange.withValues(alpha: 0.15),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.cloud_download_rounded, color: Colors.orange, size: 44),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Sincronización Obligatoria',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: _isDarkMode ? Colors.white : Colors.black87,
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            'Se detectaron nuevos movimientos o cambios cargados desde territorio. Debés sincronizar ahora para actualizar el inventario antes de continuar operando.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14,
+              color: _isDarkMode ? Colors.white70 : Colors.black54,
+              height: 1.4,
+            ),
+          ),
+          actionsAlignment: MainAxisAlignment.center,
+          actions: [
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.orange,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  elevation: 2,
+                ),
+                icon: const Icon(Icons.sync_rounded),
+                label: const Text(
+                  'Sincronizar ahora',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                onPressed: () {
+                  Navigator.of(dialogContext).pop();
+                  _isRemoteUpdateDialogOpen = false;
+                  setState(() {
+                    _hasRemoteUpdates = false;
+                  });
+                  _sincronizarConNube(context);
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    _isRemoteUpdateDialogOpen = false;
   }
 
   @override
@@ -369,6 +461,9 @@ class _AbastoAppState extends State<AbastoApp> {
                     setState(() {
                       _hasRemoteUpdates = hasUpdates;
                     });
+                    if (hasUpdates) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) => _showRemoteUpdatesBlockingDialog(context));
+                    }
                   },
                 ),
         ),
@@ -449,7 +544,11 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_selectedSemaforoId != null) {
       configBox.put('active_semaforo_id', _selectedSemaforoId);
       if (widget.onSemaforoChanged != null && widget.selectedSemaforoId != _selectedSemaforoId) {
-        widget.onSemaforoChanged!(_selectedSemaforoId);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.onSemaforoChanged != null) {
+            widget.onSemaforoChanged!(_selectedSemaforoId);
+          }
+        });
       }
     }
 
@@ -521,37 +620,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
 
 
-  Widget _buildOriginBadge(Map item) {
-    final platform = item['originPlatform']?.toString() ?? 'DESKTOP';
-    final operator = item['originOperator']?.toString() ?? item['operador']?.toString() ?? item['operador_nombre']?.toString() ?? 'Sistema';
-    final isMobile = platform.toUpperCase() == 'MOBILE';
-    final icon = isMobile ? Icons.phone_iphone : Icons.computer;
-    final label = isMobile ? 'Móvil' : 'PC';
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: isMobile ? Colors.teal.withValues(alpha: 0.15) : Colors.blue.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: isMobile ? Colors.teal.shade300 : Colors.blue.shade300, width: 0.8),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 12, color: isMobile ? Colors.teal : Colors.blue),
-          const SizedBox(width: 4),
-          Text(
-            '[$label • $operator]',
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
-              color: isMobile ? Colors.teal.shade700 : Colors.blue.shade700,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 
 
 
@@ -572,11 +641,8 @@ class _HomeScreenState extends State<HomeScreen> {
       valueListenable: Hive.box('abasto_local_storage').listenable(),
       builder: (context, _, __) {
         return ValueListenableBuilder<Box>(
-          valueListenable: Hive.box('abasto_historial_storage').listenable(),
+          valueListenable: Hive.box('abasto_semaforos_storage').listenable(),
           builder: (context, _, __) {
-            return ValueListenableBuilder<Box>(
-              valueListenable: Hive.box('abasto_semaforos_storage').listenable(),
-              builder: (context, _, __) {
         final semaforosBox = Hive.box('abasto_semaforos_storage');
         final configBox = Hive.box('abasto_config_storage');
         final tombstones = configBox.get('deleted_tombstones_abasto_semaforos_storage');
@@ -887,472 +953,20 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 32),
 
             // 3. SEMÁFORO / INVENTARIO (ABAJO DE LOS BOTONES)
-            effectiveSemaforoId == null
-                ? Container(
-                    padding: const EdgeInsets.all(24),
-                    alignment: Alignment.center,
-                    child: Text(
-                      'Selecciona o crea un depósito para ver sus suministros.',
-                      style: TextStyle(color: isDark ? Colors.white60 : Colors.black54),
-                    ),
-                  )
-                : ValueListenableBuilder<Box>(
-                    valueListenable: Hive.box('abasto_semaforos_storage').listenable(),
-                    builder: (context, semaforosBox, _) {
-                      final currentSemaforo = activeSemaforosMap[effectiveSemaforoId];
-                      final currentNombre = currentSemaforo?['nombre']?.toString() ?? 'Depósito';
-                      final currentDesc = currentSemaforo?['descripcion']?.toString() ?? '';
-
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  currentNombre,
-                                  style: TextStyle(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.bold,
-                                    color: isDark ? Colors.white : Colors.black87,
-                                  ),
-                                ),
-                              ),
-                              OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.orange,
-                                  backgroundColor: isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade100,
-                                  side: BorderSide(color: Colors.orange.withValues(alpha: 0.5)),
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                                ),
-                                icon: const Icon(Icons.history, size: 16),
-                                label: const Text('Historial'),
-                                onPressed: () => OperacionesDialogs.mostrarDialogoHistorialComedor(context, effectiveSemaforoId, currentNombre),
-                              ),
-                            ],
-                          ),
-                          if (currentDesc.isNotEmpty) ...[
-                            const SizedBox(height: 4),
-                            Text(
-                              currentDesc,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontStyle: FontStyle.italic,
-                                color: isDark ? Colors.white60 : Colors.black54,
-                              ),
-                            ),
-                          ],
-                          const Divider(height: 24),
-
-                          ValueListenableBuilder<Box>(
-                            valueListenable: Hive.box('abasto_local_storage').listenable(),
-                            builder: (context, box, _) {
-                              final allKeys = box.keys.toList();
-                              final filteredKeys = allKeys.where((key) {
-                                final item = box.get(key);
-                                if (item == null || item is! Map) return false;
-                                return item['semaforoId']?.toString() == effectiveSemaforoId;
-                              }).toList();
-
-                              filteredKeys.sort((a, b) {
-                                final itemA = box.get(a);
-                                final itemB = box.get(b);
-                                final fechaA = itemA is Map ? (itemA['fechaIngreso']?.toString() ?? '') : '';
-                                final fechaB = itemB is Map ? (itemB['fechaIngreso']?.toString() ?? '') : '';
-                                if (fechaA.isNotEmpty && fechaB.isNotEmpty) {
-                                  return fechaB.compareTo(fechaA);
-                                }
-                                return b.toString().compareTo(a.toString());
-                              });
-
-                              if (filteredKeys.isEmpty) {
-                                return Container(
-                                  padding: const EdgeInsets.all(32),
-                                  alignment: Alignment.center,
-                                  decoration: BoxDecoration(
-                                    color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
-                                    borderRadius: BorderRadius.circular(16),
-                                    border: Border.all(
-                                      color: isDark ? Colors.white12 : Colors.grey.shade300,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    'Depósito sin suministros registrados.',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      fontSize: 16,
-                                      color: isDark ? Colors.white60 : Colors.black54,
-                                    ),
-                                  ),
-                                );
-                              }
-
-                              return ListView.builder(
-                                shrinkWrap: true,
-                                physics: const NeverScrollableScrollPhysics(),
-                                itemCount: filteredKeys.length,
-                                itemBuilder: (context, index) {
-                                  final key = filteredKeys[index];
-                                  final item = box.get(key);
-                                  if (item == null || item is! Map) return const SizedBox.shrink();
-
-                                  final nombre = item['nombre']?.toString() ?? 'Sin nombre';
-                                  final cantidad = (item['cantidad'] as num?)?.toDouble() ?? 0.0;
-                                  final categoria = item['categoria']?.toString() ?? 'General';
-                                  final donante = item['donanteNombre']?.toString() ?? 'Donante Anónimo';
-                                  
-                                  final Color statusColor;
-                                  final IconData statusIcon;
-                                  if (cantidad <= 5.0) {
-                                    statusColor = Colors.red;
-                                    statusIcon = Icons.error_outline;
-                                  } else if (cantidad <= 15.0) {
-                                    statusColor = Colors.amber;
-                                    statusIcon = Icons.warning_amber_rounded;
-                                  } else {
-                                    statusColor = Colors.green;
-                                    statusIcon = Icons.check_circle_outline;
-                                  }
-
-                                  return Card(
-                                    margin: const EdgeInsets.symmetric(vertical: 6),
-                                    elevation: 2,
-                                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(12),
-                                      side: BorderSide(
-                                        color: statusColor.withValues(alpha: 0.5),
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(12.0),
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              CircleAvatar(
-                                                backgroundColor: statusColor.withValues(alpha: 0.2),
-                                                child: Icon(
-                                                  statusIcon,
-                                                  color: statusColor,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 12),
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                                  children: [
-                                                    Text(
-                                                      nombre,
-                                                      style: TextStyle(
-                                                        fontWeight: FontWeight.bold,
-                                                        fontSize: 16,
-                                                        color: isDark ? Colors.white : Colors.black87,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(height: 4),
-                                                    Row(
-                                                      children: [
-                                                        Expanded(
-                                                          child: Text(
-                                                            'Categoría: $categoria • Donante: $donante',
-                                                            style: TextStyle(
-                                                              color: isDark ? Colors.white60 : Colors.black54,
-                                                              fontSize: 12,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                        const SizedBox(width: 8),
-                                                        _buildOriginBadge(item),
-                                                      ],
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 12),
-                                          LayoutBuilder(
-                                            builder: (ctx, constraints) {
-                                              final badgeWidget = Container(
-                                                padding: const EdgeInsets.symmetric(
-                                                  horizontal: 12,
-                                                  vertical: 6,
-                                                ),
-                                                decoration: BoxDecoration(
-                                                  color: statusColor.withValues(alpha: 0.15),
-                                                  borderRadius: BorderRadius.circular(20),
-                                                ),
-                                                child: Text(
-                                                  '${StorageService.formatCantidad(cantidad, item['unidad_medida']?.toString() ?? 'Unidades')} ${item['unidad_medida'] ?? 'un.'}',
-                                                  style: TextStyle(
-                                                    color: statusColor,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
-                                                ),
-                                              );
-
-                                              final buttonsWidget = Wrap(
-                                                spacing: 8,
-                                                runSpacing: 8,
-                                                alignment: WrapAlignment.center,
-                                                children: [
-                                                  ElevatedButton.icon(
-                                                    style: ElevatedButton.styleFrom(
-                                                      backgroundColor: Colors.orange.shade700,
-                                                      foregroundColor: Colors.white,
-                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                                                    ),
-                                                    icon: const Icon(Icons.edit, size: 16),
-                                                    label: const Text('Editar'),
-                                                    onPressed: () => OperacionesDialogs.mostrarDialogoEditarProducto(context, key, item),
-                                                  ),
-                                                  ElevatedButton.icon(
-                                                    style: ElevatedButton.styleFrom(
-                                                      backgroundColor: Colors.orange,
-                                                      foregroundColor: Colors.white,
-                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                                                    ),
-                                                    icon: const Icon(Icons.outbox_rounded, size: 16),
-                                                    label: const Text('Registrar Salida'),
-                                                    onPressed: () => OperacionesDialogs.mostrarDialogoEgreso(context, key, item, effectiveSemaforoId),
-                                                  ),
-                                                ],
-                                              );
-
-                                              if (constraints.maxWidth < 520) {
-                                                return Column(
-                                                  crossAxisAlignment: CrossAxisAlignment.center,
-                                                  children: [
-                                                    badgeWidget,
-                                                    const SizedBox(height: 10),
-                                                    buttonsWidget,
-                                                  ],
-                                                );
-                                              } else {
-                                                return Row(
-                                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                  children: [
-                                                    badgeWidget,
-                                                    buttonsWidget,
-                                                  ],
-                                                );
-                                              }
-                                            },
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                },
-                              );
-                            },
-                          ),
-                        ],
-                      );
-                    },
-                  ),
+            StockComedorPanel(isDark: isDark, effectiveSemaforoId: effectiveSemaforoId, activeSemaforosMap: activeSemaforosMap),
 
             const SizedBox(height: 32),
 
             // 4. HISTORIAL GLOBAL
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'Historial Global',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black87,
-                  ),
-                ),
-                Text(
-                  'Todos los depósitos',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: isDark ? Colors.white60 : Colors.black54,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            ValueListenableBuilder<Box>(
-              valueListenable: Hive.box('abasto_historial_storage').listenable(),
-              builder: (context, historialBox, _) {
-                final allKeys = historialBox.keys.toList();
-                final histList = allKeys.map((k) => historialBox.get(k)).where((h) => h is Map).cast<Map>().toList();
-                histList.sort((a, b) => (b['fecha']?.toString() ?? '').compareTo(a['fecha']?.toString() ?? ''));
-
-                if (histList.isEmpty) {
-                  return Container(
-                    padding: const EdgeInsets.all(20),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: isDark ? Colors.white12 : Colors.grey.shade200,
-                      ),
-                    ),
-                    child: Text(
-                      'No hay movimientos o eventos registrados en el sistema.',
-                      style: TextStyle(
-                        color: isDark ? Colors.white60 : Colors.black54,
-                      ),
-                    ),
-                  );
-                }
-
-                final semaforosBox = Hive.box('abasto_semaforos_storage');
-
-                return ListView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: histList.length,
-                  itemBuilder: (context, index) {
-                    final item = histList[index];
-                    final tipo = item['tipo']?.toString() ?? 'INGRESO';
-                    final producto = item['producto']?.toString() ?? 'Producto';
-                    final cantidad = (item['cantidad'] as num?)?.toDouble() ?? 0.0;
-                    final rawUnidad = item['unidad_medida']?.toString() ?? 'Unidades';
-                    final String suffix = switch (rawUnidad) {
-                      'Kilogramos (kg)' => 'kg',
-                      'Litros (L)' => 'L',
-                      'Pares' => 'pares',
-                      _ => rawUnidad.toLowerCase().contains('kg') ? 'kg' : rawUnidad.toLowerCase().contains('litr') ? 'L' : rawUnidad.toLowerCase().contains('par') ? 'pares' : 'un.',
-                    };
-                    final detalle = item['detalle']?.toString() ?? '';
-                    final operador = item['operador']?.toString() ?? item['operador_nombre']?.toString() ?? 'Sistema';
-                    final fechaRaw = item['fecha']?.toString() ?? '';
-                    final semId = item['semaforoId']?.toString().trim();
-                    String depositoStr = 'Sistema / General';
-                    if (semId != null && semId.isNotEmpty && semId.toLowerCase() != 'global') {
-                      final semData = semaforosBox.get(semId);
-                      if (semData != null && semData is Map) {
-                        depositoStr = semData['nombre']?.toString() ?? 'Depósito';
-                      } else {
-                        depositoStr = 'Depósito Eliminado';
-                      }
-                    }
-
-                    DateTime? parsedDate = DateTime.tryParse(fechaRaw);
-                    String fechaStr = parsedDate != null
-                        ? '${parsedDate.day.toString().padLeft(2, '0')}/${parsedDate.month.toString().padLeft(2, '0')}/${parsedDate.year} ${parsedDate.hour.toString().padLeft(2, '0')}:${parsedDate.minute.toString().padLeft(2, '0')}'
-                        : 'Reciente';
-
-                    Color actionColor = Colors.green;
-                    IconData actionIcon = Icons.arrow_upward;
-                    final formattedQty = StorageService.formatCantidad(cantidad, rawUnidad);
-                    String amountText = '+${formattedQty} $suffix';
-
-                    if (tipo == 'EGRESO') {
-                      actionColor = Colors.red;
-                      actionIcon = Icons.arrow_downward;
-                      amountText = '-${formattedQty} $suffix';
-                    } else if (tipo == 'EDITAR_PRODUCTO') {
-                      actionColor = Colors.orange;
-                      actionIcon = Icons.edit_note;
-                      amountText = 'Editado';
-                    } else {
-                      actionColor = Colors.blue;
-                      actionIcon = Icons.info;
-                      amountText = tipo.replaceAll('_', ' ');
-                    }
-
-                    return Container(
-                      margin: const EdgeInsets.symmetric(vertical: 4),
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade50,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: isDark ? Colors.white10 : Colors.grey.shade200,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          CircleAvatar(
-                            radius: 16,
-                            backgroundColor: actionColor.withValues(alpha: 0.2),
-                            child: Icon(actionIcon, color: actionColor, size: 18),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        producto,
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 14,
-                                          color: isDark ? Colors.white : Colors.black87,
-                                        ),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    Text(
-                                      amountText,
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 14,
-                                        color: actionColor,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 2),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        'Depósito: $depositoStr • Op: $operador${detalle.isNotEmpty ? ' • $detalle' : ''}',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: isDark ? Colors.white60 : Colors.black54,
-                                        ),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      fechaStr,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: isDark ? Colors.white38 : Colors.black45,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                );
-              },
+            HistorialGlobalSection(
+              isDark: isDark,
+              currentOperator: widget.currentUsuarioLogueado,
             ),
             const SizedBox(height: 24),
           ],
         ),
       ),
     );
-              },
-            );
           },
         );
       },
